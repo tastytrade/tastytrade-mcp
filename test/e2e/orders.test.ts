@@ -414,7 +414,7 @@ describe("customer-level order tools", () => {
   // bearer. The customer is now the authenticated one and the argument is gone,
   // so the route is `/customers/me/...` and a value like "12345" is refused
   // nowhere because there is nowhere to put it.
-  it("get_customer_live_orders GETs /customers/me/orders/live and forwards only account-numbers[]", async () => {
+  it("get_customer_live_orders GETs /customers/me/orders/live with account-numbers[] and pages at 200", async () => {
     const fixture = loadFixture("tastytrade_get_customer_live_orders") as {
       items: Array<Record<string, unknown>>;
     };
@@ -434,9 +434,13 @@ describe("customer-level order tools", () => {
     });
 
     const req = requestFor(h, "GET", "/customers/me/orders/live");
-    // The tool's schema exposes only account_numbers, and the dispatcher
-    // forwards exactly one param — no date/status filters leak in.
-    expect(req.params).toEqual({ "account-numbers[]": [ACCT] });
+    // The tool's schema exposes only account_numbers, so no date/status
+    // filters leak in; the client adds only its own paging.
+    expect(req.params).toEqual({
+      "account-numbers[]": [ACCT],
+      "per-page": 200,
+      "page-offset": 0,
+    });
     expectKebabOnly(req);
     expect(result).toEqual(fixture.items);
   });

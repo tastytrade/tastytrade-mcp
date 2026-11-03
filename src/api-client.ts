@@ -739,6 +739,12 @@ export function withDefaultOrderSearchStart(
   return out;
 }
 
+/** Largest `per-page` order-api accepts on `/orders/live`. */
+const LIVE_ORDERS_PER_PAGE = 200;
+
+/** Most `/orders/live` pages fetched before refusing (10,000 orders). */
+const MAX_LIVE_ORDER_PAGES = 50;
+
 /**
  * The entity a state-changing 2xx is REQUIRED to carry, or a refusal.
  *
@@ -1861,13 +1867,10 @@ export class TastytradeClient {
     customerId: string,
     params?: Record<string, unknown>,
   ) {
-    const response = await this.client.get(
+    return this.getAllLiveOrderPages(
       apiPath(["/customers/", seg("customer_id", customerId), "/orders/live"]),
-      {
-        params: params ?? {},
-      },
+      params ?? {},
     );
-    return envelopeItemsOrBody(response);
   }
 
   async getOrder(accountNumber: string, orderId: string) {
@@ -1883,14 +1886,69 @@ export class TastytradeClient {
   }
 
   async getLiveOrders(accountNumber: string) {
-    const response = await this.client.get(
+    return this.getAllLiveOrderPages(
       apiPath([
         "/accounts/",
         seg("account_number", accountNumber),
         "/orders/live",
       ]),
+      {},
     );
-    return envelopeItems(response);
+  }
+
+  /**
+   * Every page of an `/orders/live` list at LIVE_ORDERS_PER_PAGE, concatenated,
+   * so callers keep getting the complete list while each upstream response
+   * stays bounded. A response without `pagination` is the only page; an empty
+   * page ends the walk early.
+   *
+   * This is the reconciliation read after an in-doubt write, so it never
+   * returns a partial or silently emptied list: a page without an items array,
+   * or more than MAX_LIVE_ORDER_PAGES pages, is an upstream_error. Items are
+   * deduped by `id`, because an order placed mid-walk shifts every row down one
+   * and repeats a row across the page boundary.
+   */
+  private async getAllLiveOrderPages(
+    path: string,
+    params: Record<string, unknown>,
+  ): Promise<unknown[]> {
+    const items: unknown[] = [];
+    const seen = new Set<string>();
+    for (let pageOffset = 0; pageOffset < MAX_LIVE_ORDER_PAGES; pageOffset++) {
+      const response = await this.client.get(path, {
+        params: {
+          ...params,
+          "per-page": LIVE_ORDERS_PER_PAGE,
+          "page-offset": pageOffset,
+        },
+      });
+      const page = envelopeItems(response);
+      if (!Array.isArray(page)) {
+        throw toolError({
+          code: "upstream_error",
+          message: `The tastytrade API answered page ${pageOffset} of ${path} without an items array, so the live orders could not be read. No state was changed.`,
+          retryable: false,
+        });
+      }
+      if (page.length === 0) return items;
+      for (const item of page) {
+        const id = (item as { id?: unknown } | null)?.id;
+        if (id !== undefined && id !== null) {
+          if (seen.has(String(id))) continue;
+          seen.add(String(id));
+        }
+        items.push(item);
+      }
+      const totalPages = Number(response.data?.pagination?.["total-pages"]);
+      if (!Number.isFinite(totalPages) || pageOffset + 1 >= totalPages) {
+        return items;
+      }
+    }
+    throw toolError({
+      code: "upstream_error",
+      message: `${path} has more than ${MAX_LIVE_ORDER_PAGES} pages of live orders; refusing to return a partial list. No state was changed.`,
+      retryable: false,
+    });
   }
 
   async placeOrder(accountNumber: string, orderData: any) {

@@ -315,7 +315,7 @@ const PINNED: ReadonlyArray<
   [
     "getCustomerLiveOrders",
     (c) => c.getCustomerLiveOrders("me", { "status[]": ["Live"] }),
-    "status%5B%5D=Live",
+    "status%5B%5D=Live&per-page=200&page-offset=0",
   ],
   [
     "getInstruments",
