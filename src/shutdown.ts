@@ -15,11 +15,33 @@ import type { ToolError } from "./safety/errors.js";
 /**
  * How long in-flight calls may keep running after the first signal.
  *
- * Equal to the HTTP client's default request timeout, so a request that is
- * already on the wire when the signal arrives can finish or time out inside the
- * window instead of being cut off partway.
+ * A fixed 30 seconds. It is the same length as the HTTP client's default socket
+ * (inactivity) timeout, but it is NOT tied to the HTTP timeouts and does not wait
+ * out a request on the wire: a request is only bounded by the per-request wall
+ * clock, which defaults to three times the socket timeout (90 s) and rises with
+ * `TASTYTRADE_HTTP_TIMEOUT_MS`. A slow broker can therefore still hold a call
+ * when this bound ends. The process then exits anyway and logs which tools were
+ * still running, and, for one that can change the account, that its outcome is
+ * unknown (see {@link installShutdownHandlers}). The supervisor's stop timeout
+ * has to be longer than this; the README gives the number.
  */
 export const SHUTDOWN_DRAIN_MS = 30_000;
+
+/** What a call that is not a registered tool is listed as. Never the caller's text. */
+export const UNRECOGNISED_TOOL = "(unrecognised tool name)";
+
+/** What the shutdown log says about one running call. */
+export interface RunningCall {
+  /** A registered tool's name, or {@link UNRECOGNISED_TOOL}. Never an argument. */
+  readonly tool: string;
+  /** True for a write or destructive tool: it may have reached the broker. */
+  readonly mayChangeAccount: boolean;
+}
+
+const UNNAMED_CALL: RunningCall = {
+  tool: "(unnamed call)",
+  mayChangeAccount: false,
+};
 
 /**
  * The reason the server's shutdown signal is aborted with, so a pre-submit check
@@ -30,7 +52,13 @@ export const SHUTDOWN_ABORT_REASON = Symbol("tastytrade-mcp.shutdown");
 
 /** How a drain ended. */
 export type DrainOutcome =
-  { drained: true } | { drained: false; stillRunning: number };
+  | { drained: true }
+  | {
+      drained: false;
+      stillRunning: number;
+      /** The calls still open, for the log. */
+      calls: readonly RunningCall[];
+    };
 
 /**
  * A counter of running calls that can be closed to new ones.
@@ -42,17 +70,21 @@ export type DrainOutcome =
 export class InFlight {
   private count = 0;
   private closed = false;
+  private readonly live = new Set<RunningCall>();
   private readonly waiters: Array<() => void> = [];
 
   /** Start a call. `null` means the server is shutting down: do not start it. */
-  admit(): (() => void) | null {
+  admit(call: RunningCall = UNNAMED_CALL): (() => void) | null {
     if (this.closed) return null;
     this.count++;
+    const entry: RunningCall = { ...call };
+    this.live.add(entry);
     let released = false;
     return () => {
       if (released) return;
       released = true;
       this.count--;
+      this.live.delete(entry);
       if (this.count === 0) {
         for (const wake of this.waiters.splice(0)) wake();
       }
@@ -67,6 +99,11 @@ export class InFlight {
   /** Calls admitted and not yet released. */
   get running(): number {
     return this.count;
+  }
+
+  /** The calls admitted and not yet released, by tool. */
+  get calls(): readonly RunningCall[] {
+    return [...this.live];
   }
 
   /**
@@ -88,7 +125,11 @@ export class InFlight {
       const timer = setTimeout(() => {
         const at = this.waiters.indexOf(wake);
         if (at >= 0) this.waiters.splice(at, 1);
-        resolve({ drained: false, stillRunning: this.count });
+        resolve({
+          drained: false,
+          stillRunning: this.count,
+          calls: this.calls,
+        });
       }, ms);
       timer.unref();
       this.waiters.push(wake);
@@ -181,6 +222,8 @@ export type ShutdownSignal = "SIGTERM" | "SIGINT";
 export interface ShutdownTarget {
   /** Calls started and not yet finished, for the log line. */
   readonly running: number;
+  /** The same calls, by tool, for the log when the bound is reached. */
+  readonly runningCalls: readonly RunningCall[];
   /** Stop starting calls, and wait up to `ms` for the running ones. */
   beginShutdown(ms: number): Promise<DrainOutcome>;
   /**
@@ -196,6 +239,42 @@ export interface ShutdownDeps {
   exit(code: number): void;
   /** One line to stderr. Never given a tool argument. */
   log(line: string): void;
+}
+
+/** `a, b x2`: each tool once, with a count when it is running more than once. */
+function describeCalls(calls: readonly RunningCall[]): string {
+  if (calls.length === 0) return "tool names unavailable";
+  const counts = new Map<string, number>();
+  for (const call of calls) {
+    counts.set(call.tool, (counts.get(call.tool) ?? 0) + 1);
+  }
+  return [...counts]
+    .map(([tool, n]) => (n > 1 ? `${tool} x${n}` : tool))
+    .join(", ");
+}
+
+/**
+ * The log lines for a drain that ended with calls still open: which tools, and
+ * a warning for each write or destructive one, because a request that was on the
+ * wire when the process exits may or may not have reached the broker.
+ */
+function stillRunningLines(
+  stillRunning: number,
+  calls: readonly RunningCall[],
+): string[] {
+  const lines = [
+    `[tastytrade-mcp] shutdown: ${stillRunning} tool call(s) still running at the bound; exiting anyway (${describeCalls(calls)})`,
+  ];
+  const mutating = [
+    ...new Set(calls.filter((c) => c.mayChangeAccount).map((c) => c.tool)),
+  ];
+  if (mutating.length > 0) {
+    lines.push(
+      `[tastytrade-mcp] WARNING: ${mutating.join(", ")} may already have reached the broker, and its outcome is not known. ` +
+        `Check the account's orders and positions before retrying it; a retry made without checking can place or change an order twice.`,
+    );
+  }
+  return lines;
 }
 
 /**
@@ -229,18 +308,21 @@ export function installShutdownHandlers(
         outcome = await target.beginShutdown(SHUTDOWN_DRAIN_MS);
       } catch {
         // Not expected, but the exit must still happen, and non-zero.
-        outcome = { drained: false, stillRunning: target.running };
+        outcome = {
+          drained: false,
+          stillRunning: target.running,
+          calls: target.runningCalls,
+        };
       }
       try {
         await target.close();
       } catch {
         // Closing a transport that is already gone is not worth a failed exit.
       }
-      deps.log(
-        outcome.drained
-          ? "[tastytrade-mcp] shutdown: every in-flight call finished"
-          : `[tastytrade-mcp] shutdown: ${outcome.stillRunning} tool call(s) still running at the bound; exiting anyway`,
-      );
+      const lines = outcome.drained
+        ? ["[tastytrade-mcp] shutdown: every in-flight call finished"]
+        : stillRunningLines(outcome.stillRunning, outcome.calls);
+      for (const line of lines) deps.log(line);
       deps.exit(outcome.drained ? 0 : 1);
     })();
   };

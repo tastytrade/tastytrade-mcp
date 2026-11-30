@@ -4,7 +4,14 @@
  * out.
  */
 
-import { describe, it, expect, beforeEach, afterEach } from "@jest/globals";
+import {
+  describe,
+  it,
+  expect,
+  beforeEach,
+  afterEach,
+  jest,
+} from "@jest/globals";
 import { createHarness, callOk } from "./harness.js";
 import type { Harness, Route } from "./harness.js";
 import { _resetRateLimitsForTest } from "../../src/safety/rate-limit.js";
@@ -314,6 +321,121 @@ describe("a call that is running when the signal arrives, through close()", () =
     expect(res.isError).toBeFalsy();
     expect(res.content?.[0]?.text).toContain("9001");
     await expect(shutdown.exited).resolves.toBe(0);
+  });
+
+  it("names an order still on the wire at the bound, warns it may have landed, and exits 1", async () => {
+    const args = {
+      account_number: ACCT,
+      order_type: "Limit",
+      time_in_force: "Day",
+      price: "10.00",
+      price_effect: "Debit",
+      legs: [
+        {
+          symbol: "AAPL",
+          instrument_type: "Equity",
+          action: "Buy to Open",
+          quantity: 1,
+        },
+      ],
+    };
+    h = await createHarness({
+      routes: [
+        { matcher: POSITION_LIMIT, method: "GET", reply: { data: {} } },
+        {
+          matcher: `/accounts/${ACCT}/trading-status`,
+          method: "GET",
+          reply: { data: {} },
+        },
+        {
+          matcher: `/accounts/${ACCT}/orders/dry-run`,
+          method: "POST",
+          reply: {
+            data: {
+              order: { id: 1, status: "Received" },
+              warnings: [],
+              "buying-power-effect": {
+                "change-in-buying-power": "100.00",
+                "change-in-buying-power-effect": "Debit",
+              },
+            },
+          },
+        },
+        {
+          matcher: `/accounts/${ACCT}/orders`,
+          method: "POST",
+          reply: {
+            data: { order: { id: 9001, status: "Received" } },
+            delayMs: 400,
+          },
+        },
+      ],
+    });
+    const dry = (await callOk(h, "tastytrade_dry_run_order", args)) as {
+      confirmation_token: string;
+    };
+    // The production bound is 30 s; this run uses 100 ms of it so the order is
+    // still on the wire when it ends. Everything else is the real sequence.
+    const realBegin = h.server.beginShutdown.bind(h.server);
+    jest
+      .spyOn(h.server, "beginShutdown")
+      .mockImplementation(() => realBegin(100));
+    const shutdown = realShutdown(h.server);
+
+    const placing = h.client
+      .callTool({
+        name: "tastytrade_place_order",
+        arguments: { ...args, confirmation_token: dry.confirmation_token },
+      })
+      .catch(() => undefined);
+    await untilRequested(h, `/accounts/${ACCT}/orders`);
+    shutdown.signal("SIGTERM");
+
+    await expect(shutdown.exited).resolves.toBe(1);
+    expect(shutdown.log.slice(1)).toEqual([
+      "[tastytrade-mcp] shutdown: 1 tool call(s) still running at the bound; exiting anyway (tastytrade_place_order)",
+      "[tastytrade-mcp] WARNING: tastytrade_place_order may already have reached the broker, and its outcome is not known. Check the account's orders and positions before retrying it; a retry made without checking can place or change an order twice.",
+    ]);
+    // Names only: no argument and no token reaches the log.
+    const logged = shutdown.log.join("\n");
+    expect(logged).not.toContain("AAPL");
+    expect(logged).not.toContain(ACCT);
+    expect(logged).not.toContain(dry.confirmation_token);
+    await h.close();
+    h = undefined;
+    await placing;
+  });
+
+  it("names a read still running at the bound without an order warning", async () => {
+    h = await createHarness({
+      routes: [
+        {
+          matcher: BALANCES,
+          method: "GET",
+          reply: { data: {}, delayMs: 400 },
+        },
+      ],
+    });
+    const realBegin = h.server.beginShutdown.bind(h.server);
+    jest
+      .spyOn(h.server, "beginShutdown")
+      .mockImplementation(() => realBegin(100));
+    const shutdown = realShutdown(h.server);
+    const running = h.client
+      .callTool({
+        name: "tastytrade_get_balances",
+        arguments: { account_number: ACCT },
+      })
+      .catch(() => undefined);
+    await untilRunning(h, 1);
+    shutdown.signal("SIGTERM");
+    await expect(shutdown.exited).resolves.toBe(1);
+    expect(shutdown.log.slice(1)).toEqual([
+      "[tastytrade-mcp] shutdown: 1 tool call(s) still running at the bound; exiting anyway (tastytrade_get_balances)",
+    ]);
+    await h.close();
+    h = undefined;
+    await running;
   });
 
   it("still exits 1 on a second signal, and refuses new calls while draining", async () => {

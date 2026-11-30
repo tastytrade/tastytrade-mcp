@@ -360,6 +360,16 @@ out, lets the calls already running finish for up to 30 seconds, then exits. A
 second signal exits at once. A confirmation token does not survive a restart, so
 run the matching `dry_run_*` tool again after one.
 
+The 30 seconds is a fixed bound, not the HTTP timeout: a request already on the
+wire to a slow broker can outlast it. If a call is still running when it ends, the
+server logs the tool names to stderr and exits with code 1. For a write or
+destructive tool the log adds a warning that the order may already have reached
+the broker, so check the account's orders and positions before retrying it. Set
+the container stop timeout above the bound, to at least 35 seconds
+(`docker stop -t 35`, `docker run --stop-timeout 35`, or Kubernetes
+`terminationGracePeriodSeconds: 35`), or the supervisor will send SIGKILL
+(Docker's default is 10 seconds) before the server has finished and logged.
+
 ### Order attribution
 
 Every order this server submits is tagged, server-side, with `source`, a field

@@ -15,6 +15,7 @@ import {
 } from "../src/shutdown.js";
 import type {
   DrainOutcome,
+  RunningCall,
   ShutdownDeps,
   ShutdownSignal,
   ShutdownTarget,
@@ -83,7 +84,29 @@ describe("InFlight", () => {
     await Promise.resolve();
     expect(settled).toBe(false);
     jest.advanceTimersByTime(1);
-    await expect(done).resolves.toEqual({ drained: false, stillRunning: 1 });
+    await expect(done).resolves.toEqual({
+      drained: false,
+      stillRunning: 1,
+      calls: [{ tool: "(unnamed call)", mayChangeAccount: false }],
+    });
+  });
+
+  it("names the calls still open at the bound, and not the ones that finished", async () => {
+    jest.useFakeTimers();
+    const flight = new InFlight();
+    const finished = flight.admit({
+      tool: "tastytrade_get_balances",
+      mayChangeAccount: false,
+    });
+    flight.admit({ tool: "tastytrade_place_order", mayChangeAccount: true });
+    finished?.();
+    const done = flight.drain(5000);
+    jest.advanceTimersByTime(5000);
+    await expect(done).resolves.toEqual({
+      drained: false,
+      stillRunning: 1,
+      calls: [{ tool: "tastytrade_place_order", mayChangeAccount: true }],
+    });
   });
 });
 
@@ -167,7 +190,7 @@ describe("shuttingDownRefusal", () => {
 });
 
 /** A target whose drain the test settles by hand. */
-function fakeTarget(running = 2) {
+function fakeTarget(running = 2, runningCalls: RunningCall[] = []) {
   const calls: string[] = [];
   let settle!: (o: DrainOutcome) => void;
   let failDrain!: (e: Error) => void;
@@ -176,6 +199,7 @@ function fakeTarget(running = 2) {
     close: jest.Mock<ShutdownTarget["close"]>;
   } = {
     running,
+    runningCalls,
     beginShutdown: jest.fn((ms: number) => {
       calls.push(`beginShutdown(${ms})`);
       return new Promise<DrainOutcome>((resolve, reject) => {
@@ -255,10 +279,54 @@ describe("installShutdownHandlers", () => {
     const { deps, logs, send } = fakeDeps(calls);
     installShutdownHandlers(target, deps);
     send("SIGINT");
-    settle({ drained: false, stillRunning: 1 });
+    settle({
+      drained: false,
+      stillRunning: 1,
+      calls: [{ tool: "tastytrade_get_balances", mayChangeAccount: false }],
+    });
     await flush();
     expect(calls).toEqual(["beginShutdown(30000)", "close", "exit(1)"]);
-    expect(logs[1]).toContain("1 tool call(s) still running");
+    expect(logs).toHaveLength(2);
+    expect(logs[1]).toBe(
+      "[tastytrade-mcp] shutdown: 1 tool call(s) still running at the bound; exiting anyway (tastytrade_get_balances)",
+    );
+  });
+
+  it("names each running tool, and warns about a write that may have landed", async () => {
+    const { target, calls, settle } = fakeTarget();
+    const { deps, logs, send } = fakeDeps(calls);
+    installShutdownHandlers(target, deps);
+    send("SIGTERM");
+    settle({
+      drained: false,
+      stillRunning: 4,
+      calls: [
+        { tool: "tastytrade_place_order", mayChangeAccount: true },
+        { tool: "tastytrade_get_balances", mayChangeAccount: false },
+        { tool: "tastytrade_get_balances", mayChangeAccount: false },
+        { tool: "tastytrade_place_order", mayChangeAccount: true },
+      ],
+    });
+    await flush();
+    expect(logs).toEqual([
+      expect.stringContaining("received SIGTERM"),
+      "[tastytrade-mcp] shutdown: 4 tool call(s) still running at the bound; exiting anyway (tastytrade_place_order x2, tastytrade_get_balances x2)",
+      "[tastytrade-mcp] WARNING: tastytrade_place_order may already have reached the broker, and its outcome is not known. Check the account's orders and positions before retrying it; a retry made without checking can place or change an order twice.",
+    ]);
+  });
+
+  it("does not warn about an order when only reads were running", async () => {
+    const { target, calls, settle } = fakeTarget();
+    const { deps, logs, send } = fakeDeps(calls);
+    installShutdownHandlers(target, deps);
+    send("SIGTERM");
+    settle({
+      drained: false,
+      stillRunning: 1,
+      calls: [{ tool: "tastytrade_dry_run_order", mayChangeAccount: false }],
+    });
+    await flush();
+    expect(logs.join("\n")).not.toContain("WARNING");
   });
 
   it("exits 1 straight away on a second signal, before the drain resolves", async () => {
@@ -286,14 +354,19 @@ describe("installShutdownHandlers", () => {
   });
 
   it("exits 1 when the drain itself fails", async () => {
-    const { target, calls, failDrain } = fakeTarget(3);
+    const { target, calls, failDrain } = fakeTarget(1, [
+      { tool: "tastytrade_cancel_order", mayChangeAccount: true },
+    ]);
     const { deps, logs, send } = fakeDeps(calls);
     installShutdownHandlers(target, deps);
     send("SIGTERM");
     failDrain(new Error("boom"));
     await flush();
     expect(calls).toEqual(["beginShutdown(30000)", "close", "exit(1)"]);
-    expect(logs[1]).toContain("3 tool call(s) still running");
+    expect(logs[1]).toBe(
+      "[tastytrade-mcp] shutdown: 1 tool call(s) still running at the bound; exiting anyway (tastytrade_cancel_order)",
+    );
+    expect(logs[2]).toContain("WARNING: tastytrade_cancel_order may already");
   });
 });
 

@@ -85,10 +85,11 @@ import {
   InFlight,
   OwedResponses,
   SHUTDOWN_ABORT_REASON,
+  UNRECOGNISED_TOOL,
   installShutdownHandlers,
   shuttingDownRefusal,
 } from "../shutdown.js";
-import type { DrainOutcome, ShutdownSignal } from "../shutdown.js";
+import type { DrainOutcome, RunningCall, ShutdownSignal } from "../shutdown.js";
 // The closed map both surfaces on the /market-data/by-type instrument-type
 // dimension read. It lives beside `InstrumentType`, whose wire values it is
 // keyed on — see MARKET_DATA_TYPE_PARAMS for why one copy matters.
@@ -3773,7 +3774,17 @@ export class TastytradeMCPServer {
     signal?: AbortSignal,
     requestId?: string | number,
   ): Promise<any> {
-    const release = this.inFlight.admit();
+    // Listed by name in the shutdown log. Only a registered tool's own name goes in,
+    // never the caller's text, and never an argument.
+    const known = lookupRegistered(TOOL_ANNOTATIONS, name);
+    const release = this.inFlight.admit(
+      known
+        ? {
+            tool: name,
+            mayChangeAccount: accessClassFor(known) !== "read",
+          }
+        : { tool: UNRECOGNISED_TOOL, mayChangeAccount: false },
+    );
     if (release === null) {
       return sanitizedErrorResult(adaptError(toolError(shuttingDownRefusal())));
     }
@@ -6452,6 +6463,11 @@ export class TastytradeMCPServer {
   /** Tool calls started and not yet finished. */
   get running(): number {
     return this.inFlight.running;
+  }
+
+  /** The same calls, by tool, for the log when the drain bound is reached. */
+  get runningCalls(): readonly RunningCall[] {
+    return this.inFlight.calls;
   }
 
   /**
