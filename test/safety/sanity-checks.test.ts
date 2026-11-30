@@ -1310,6 +1310,14 @@ describe("runSanityChecks — a position-limit payload it cannot use", () => {
     ["prose", "unlimited"],
     ["a boolean", true],
     ["null", null],
+    // risk-parameters.md types every order-size field as an integer, so only
+    // plain decimal digits are a ceiling. Number() reads each of these as a
+    // figure (16, 1000, 1.5, 100.5, 100).
+    ["hex", "0x10"],
+    ["exponent notation", "1e3"],
+    ["a fraction", 1.5],
+    ["a decimal string", "100.5"],
+    ["a signed string", "+100"],
   ])(
     "reports %s as an unusable ceiling rather than comparing against it",
     async (_label, limit) => {
@@ -1486,29 +1494,123 @@ describe("runSanityChecks — unusable leg quantities", () => {
     );
   });
 
-  it("allows a leg with NO quantity, which is what a Notional Market order is", async () => {
-    // order-submission.md: a Notional Market order carries one leg and that leg
-    // must NOT include a quantity — its size is a dollar `value`. There is no
-    // share count for a share-count limit to compare, and the notional cap is
-    // what bounds such an order.
+  // A leg with no quantity. The only order whose leg legitimately carries none
+  // is a Notional Market order, and this server builds no such body (it never
+  // emits `value`), so an opening leg without one is refused before the limits
+  // are read, whatever the record says. Before, it skipped the size check and
+  // reported per_leg_order_size as run.
+  it.each([
+    ["Buy to Open", "Equity", "AAPL"],
+    ["Sell to Open", "Equity Option", "AAPL  260417C00200000"],
+    ["Buy", "Future", "/ESM6"],
+    ["Sell", "Future", "/ESM6"],
+    [undefined, "Equity", "AAPL"],
+  ])(
+    "refuses a leg with action %s and no quantity, naming the leg, even when every ceiling is published",
+    async (action, instrumentType, symbol) => {
+      const client = makeClient({ status: CLEAN_STATUS });
+      const e = await captureRejection(
+        runSanityChecks(
+          client,
+          ACCT,
+          { legs: [{ "instrument-type": instrumentType, symbol, action }] },
+          cleanDryRun,
+        ),
+      );
+      if (!isToolErrorException(e))
+        throw new Error("expected ToolErrorException");
+      expect(Object.keys(e.toolError).sort()).toEqual([
+        "code",
+        "hint",
+        "message",
+        "retryable",
+      ]);
+      expect(e.toolError).toMatchObject({
+        code: "validation",
+        message:
+          `Leg 0 (${symbol}) might open a position and carries no quantity. ` +
+          "Refusing to submit: the per-leg order-size check cannot compare a " +
+          "quantity that is not there.",
+        retryable: false,
+        hint:
+          `Give leg 0 (${symbol}) a positive quantity, then run the matching ` +
+          "dry_run_* tool again for a fresh token. This server cannot place " +
+          "Notional Market orders, so a leg that might open a position always " +
+          "needs a quantity.",
+      });
+      // Refused before any account read.
+      expect(client.getPositionLimit).not.toHaveBeenCalled();
+      expect(client.getAccountStatus).not.toHaveBeenCalled();
+    },
+  );
+
+  it("names the opening leg with no quantity by its place in a complex order", async () => {
+    const e = await captureRejection(
+      runSanityChecks(
+        makeClient({ status: CLEAN_STATUS }),
+        ACCT,
+        {
+          "trigger-order": {
+            legs: [
+              {
+                "instrument-type": "Equity",
+                symbol: "AAPL",
+                action: "Sell to Close",
+                quantity: 1,
+              },
+            ],
+          },
+          orders: [
+            {
+              legs: [
+                {
+                  "instrument-type": "Equity",
+                  symbol: "MSFT",
+                  action: "Buy to Open",
+                },
+              ],
+            },
+          ],
+        },
+        cleanDryRun,
+      ),
+    );
+    if (!isToolErrorException(e))
+      throw new Error("expected ToolErrorException");
+    expect(e.toolError.code).toBe("validation");
+    expect(e.toolError.message).toMatch(
+      /^Leg 1 \(MSFT\) might open a position/,
+    );
+    expect(e.toolError.hint).toContain("Give leg 1 (MSFT) a positive quantity");
+  });
+
+  it("sends a closing leg with no quantity, says so, and lists per_leg_order_size as not run", async () => {
     const res = await runSanityChecks(
-      makeClient({
-        limits: { "account-number": ACCT, "equity-order-size": 100 },
-        status: CLEAN_STATUS,
-      }),
+      makeClient({ status: CLEAN_STATUS }),
       ACCT,
       {
         legs: [
           {
             "instrument-type": "Equity",
             symbol: "AAPL",
-            action: "Buy to Open",
+            action: "Sell to Close",
+          },
+          {
+            "instrument-type": "Equity",
+            symbol: "MSFT",
+            action: "Buy to Close",
+            quantity: 5,
           },
         ],
       },
       cleanDryRun,
     );
-    expect(res.warnings).toEqual([]);
+    expect(res.warnings).toEqual([
+      "Closing leg(s) 0 (AAPL) carried no quantity, so they were not checked " +
+        "against a per-order size ceiling — relying on server-side enforcement.",
+    ]);
+    // tick_size: a two-leg order has no single price to check.
+    expect(res.checksNotRun).toEqual(["per_leg_order_size", "tick_size"]);
   });
 
   it("names the offending leg in a complex order", async () => {
@@ -3388,5 +3490,95 @@ describe("runSanityChecks — a failed account read decides on the legs", () => 
     const text = JSON.stringify(e.toolError);
     expect(text).not.toContain("5WX99999");
     expect(text).not.toContain(ACCT);
+  });
+
+  // A complex-order component with no legs. flattenLegs drops it, so on its own
+  // the order below would read as one whose every leg closes. Nothing shows the
+  // empty component closes anything, so it is not counted as closing.
+  const withComponent = (child: unknown): OutboundOrderBody =>
+    ({
+      "trigger-order": { legs: [leg("Sell to Close")] },
+      orders: [child],
+    }) as OutboundOrderBody;
+
+  it.each([
+    ["an empty legs list", { legs: [] }],
+    ["no legs member", {}],
+    ["a legs member that is not a list", { legs: "none" }],
+  ])(
+    "refuses a complex order with a component carrying %s when the limits read fails",
+    async (_label, child) => {
+      const e = await captureRejection(
+        runSanityChecks(downClient(), ACCT, withComponent(child), cleanDryRun),
+      );
+      if (!isToolErrorException(e))
+        throw new Error("expected ToolErrorException");
+      expect(e.toolError.code).toBe("sanity_check_failed");
+      expect(e.toolError.message).toContain(
+        "Could not read the account's position limits (no HTTP response)",
+      );
+    },
+  );
+
+  it("refuses the same order when the trading status read fails", async () => {
+    const e = await captureRejection(
+      runSanityChecks(
+        makeClient({ statusErr: true }),
+        ACCT,
+        withComponent({ legs: [] }),
+        cleanDryRun,
+      ),
+    );
+    if (!isToolErrorException(e))
+      throw new Error("expected ToolErrorException");
+    expect(e.toolError.code).toBe("sanity_check_failed");
+    expect(e.toolError.message).toContain(
+      "Could not read the account's trading status (no HTTP response)",
+    );
+  });
+
+  it("refuses the same order on a closing-only account, saying why", async () => {
+    const e = await captureRejection(
+      runSanityChecks(
+        makeClient({ status: { ...CLEAN_STATUS, "is-closing-only": true } }),
+        ACCT,
+        withComponent({ legs: [] }),
+        cleanDryRun,
+      ),
+    );
+    if (!isToolErrorException(e))
+      throw new Error("expected ToolErrorException");
+    expect(e.toolError).toMatchObject({
+      code: "sanity_check_failed",
+      message: "Account is closing-only — cannot open new positions.",
+      retryable: false,
+      hint:
+        "A component of this order carries no legs, so this server cannot " +
+        "confirm that the order only closes. Give every component its legs " +
+        "and run the dry-run again.",
+    });
+  });
+
+  it("sends the order with the warning when every component carries its closing legs", async () => {
+    // Control: only the empty component differs from the refusals above.
+    const res = await runSanityChecks(
+      downClient(),
+      ACCT,
+      withComponent({ legs: [leg("Buy to Close")] }),
+      cleanDryRun,
+    );
+    expect(res.warnings).toContain(
+      "Could not fetch account position limits — relying on server-side enforcement.",
+    );
+  });
+
+  it("sends a closing order on a closing-only account when every component carries legs", async () => {
+    const res = await runSanityChecks(
+      makeClient({ status: { ...CLEAN_STATUS, "is-closing-only": true } }),
+      ACCT,
+      withComponent({ legs: [leg("Buy to Close")] }),
+      cleanDryRun,
+    );
+    expect(res.warnings).toContain("Account is closing-only.");
   });
 });

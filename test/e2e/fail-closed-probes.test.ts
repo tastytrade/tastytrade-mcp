@@ -636,3 +636,90 @@ describe("a position-limit record with no ceiling for the leg's class", () => {
     expect(orderPosts(h)).toHaveLength(1);
   });
 });
+
+// ===========================================================================
+// T7. A leg with no quantity, and a complex-order component with no legs
+// ===========================================================================
+
+describe("an order leg with no quantity", () => {
+  const noQuantity = (action: string): Record<string, unknown> => ({
+    ...OPENING,
+    legs: [{ symbol: "AAPL", instrument_type: "Equity", action }],
+  });
+
+  it.each([
+    ["a record with no ceiling for the class", { "account-number": ACCT }],
+    ["a record with every ceiling", ALL_LIMITS],
+  ])(
+    "refuses an opening leg against %s, and sends nothing",
+    async (_label, limits) => {
+      h = await createHarness({
+        routes: routes(healthy(limits), healthy(CLEAN_STATUS)),
+      });
+      const args = noQuantity("Buy to Open");
+      const token = await tokenFor(h, "tastytrade_dry_run_order", args);
+      const res = await call(h, "tastytrade_place_order", {
+        ...args,
+        confirmation_token: token,
+      });
+
+      expect(res.isError).toBe(true);
+      const err = res.body as unknown as ToolError;
+      expect(err.code).toBe("validation");
+      expect(err.retryable).toBe(false);
+      expect(err.message).toContain(
+        "Leg 0 (AAPL) might open a position and carries no quantity.",
+      );
+      expect(err.hint).toContain("Give leg 0 (AAPL) a positive quantity");
+      expect(orderPosts(h)).toHaveLength(0);
+    },
+  );
+
+  it("sends a closing leg, says it was not size-checked, and lists per_leg_order_size", async () => {
+    h = await createHarness({
+      routes: routes(healthy(ALL_LIMITS), healthy(CLEAN_STATUS)),
+    });
+    const args = noQuantity("Sell to Close");
+    const token = await tokenFor(h, "tastytrade_dry_run_order", args);
+    const res = await call(h, "tastytrade_place_order", {
+      ...args,
+      confirmation_token: token,
+    });
+
+    expect(res.isError).toBe(false);
+    expect(res.body.sanity_warnings).toEqual([
+      "Closing leg(s) 0 (AAPL) carried no quantity, so they were not checked " +
+        "against a per-order size ceiling — relying on server-side enforcement.",
+    ]);
+    expect(res.body.checks_not_run).toContain("per_leg_order_size");
+    expect(orderPosts(h)).toHaveLength(1);
+  });
+});
+
+describe("a complex order with a component that carries no legs", () => {
+  const complexPosts = (harness: Harness) =>
+    harness.requests.filter(
+      (r) => r.method === "POST" && r.url === COMPLEX_ORDERS_URL,
+    );
+  const closingWithEmptyChild = (): Record<string, unknown> => {
+    const args = complexArgs("Sell to Close");
+    const [child] = args.orders as Array<Record<string, unknown>>;
+    return { ...args, orders: [{ ...child, legs: [] }] };
+  };
+
+  it("is refused when the position-limit read fails, though its only legs close", async () => {
+    h = await createHarness({
+      routes: routes({ reply: { status: 503 } }, healthy(CLEAN_STATUS)),
+    });
+    const err = await refused(
+      h,
+      "tastytrade_dry_run_complex_order",
+      "tastytrade_place_complex_order",
+      closingWithEmptyChild(),
+    );
+
+    expect(err.message).toContain("position limits");
+    expect(err.message).toContain("HTTP 503");
+    expect(complexPosts(h)).toHaveLength(0);
+  });
+});

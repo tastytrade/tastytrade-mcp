@@ -110,6 +110,28 @@ function flattenLegs(body: OutboundOrderBody): OrderLeg[] {
 }
 
 /**
+ * Does a complex order carry a component with no legs to read?
+ *
+ * flattenLegs drops such a component without a trace, so an OTO whose trigger
+ * closes and whose child carries `legs: []` would otherwise read as an order
+ * that only closes. Nothing shows that the empty component closes anything, so
+ * it is never counted as closing: the order counts as one that might open, a
+ * failed account read refuses it, and so does a closing-only account. A single
+ * order's empty leg list already counts that way in mayOpenAny.
+ */
+function hasLeglessComponent(body: OutboundOrderBody): boolean {
+  if (Array.isArray(body.legs) && body.legs.length > 0) return false;
+  const components: unknown[] = [];
+  if (body["trigger-order"] !== undefined)
+    components.push(body["trigger-order"]);
+  if (Array.isArray(body.orders)) components.push(...body.orders);
+  return components.some((component) => {
+    const legs: unknown = (component as { legs?: unknown } | null)?.legs;
+    return !Array.isArray(legs) || legs.length === 0;
+  });
+}
+
+/**
  * The per-order size ceilings this check compares a leg against.
  *
  * One field per instrument class the API publishes a ceiling for
@@ -659,7 +681,7 @@ function mayOpenAny(legs?: readonly OrderLeg[]): boolean {
 
 /**
  * A leg's quantity as a number the position-limit check can compare, or `null`
- * when the leg legitimately carries none.
+ * for a closing leg that carries none.
  *
  * Anything else throws. `Number(leg.quantity ?? 0)` is the wrong shape of guard:
  * `{"q":1}`, `"NaN"` and `"1_000"` all coerce to `NaN`, and `NaN > limit` is
@@ -672,13 +694,17 @@ function mayOpenAny(legs?: readonly OrderLeg[]): boolean {
  * Numeric STRINGS are accepted, decimals included: the API sends and accepts
  * decimal strings, and crypto quantities are fractional.
  *
- * The `null` case is a Notional Market order, not a hole. Such an order carries
- * one leg which MUST NOT include a quantity (order-submission.md): its size is a
- * dollar `value`, so there is no share count to compare, and
- * MAX_ORDER_NOTIONAL_USD bounds it below.
+ * An ABSENT quantity is refused too when the leg might open a position. The only
+ * order whose leg legitimately carries none is a Notional Market order
+ * (order-submission.md), and this server never builds one: the order bodies emit
+ * no `value` or `value-effect`. So an opening leg with no quantity is a malformed
+ * order, and passing over it would send an opening order with no size check and
+ * report `per_leg_order_size` as run. A leg that is exactly Buy to Close or Sell
+ * to Close returns `null` instead: it goes ahead, and the caller lists the check
+ * as not run for it.
  *
  * `validation`, not `sanity_check_failed`, and the code is load-bearing: the
- * dispatcher's boundary guard refuses this exact condition as `validation`, and
+ * dispatcher's boundary guard refuses an unreadable quantity as `validation`, and
  * one mistake must not present two different codes depending on which layer
  * caught it. `sanity_check_failed` means the order was checked against live
  * account state and failed; an unreadable quantity fails before any account fact
@@ -686,7 +712,23 @@ function mayOpenAny(legs?: readonly OrderLeg[]): boolean {
  */
 function usableLegQuantity(leg: OrderLeg, index: number): number | null {
   const raw: unknown = leg.quantity;
-  if (raw === undefined) return null;
+  if (raw === undefined) {
+    if (!mayOpenPosition(leg)) return null;
+    const named = `leg ${index} (${describeSymbol(leg.symbol)})`;
+    throw toolError({
+      code: "validation",
+      message:
+        `Leg ${index} (${describeSymbol(leg.symbol)}) might open a position and ` +
+        `carries no quantity. Refusing to submit: the per-leg order-size check ` +
+        `cannot compare a quantity that is not there.`,
+      retryable: false,
+      hint:
+        `Give ${named} a positive quantity, then run the matching dry_run_* ` +
+        `tool again for a fresh token. This server cannot place Notional ` +
+        `Market orders, so a leg that might open a position always needs a ` +
+        `quantity.`,
+    });
+  }
   const parsed =
     typeof raw === "number"
       ? raw
@@ -702,7 +744,7 @@ function usableLegQuantity(leg: OrderLeg, index: number): number | null {
       `submit: the per-leg order-size check cannot compare a quantity it ` +
       `cannot read.`,
     retryable: false,
-    hint: 'quantity is the number of shares / contracts / units and must be a positive, finite number; a numeric string such as "1.5" is fine, and fractional quantities are allowed (cryptocurrency). Direction comes from `action`, never from the sign of quantity. Omit quantity only for a Notional Market order, which is sized by `value` instead.',
+    hint: 'quantity is the number of shares / contracts / units and must be a positive, finite number; a numeric string such as "1.5" is fine, and fractional quantities are allowed (cryptocurrency). Direction comes from `action`, never from the sign of quantity.',
   });
 }
 
@@ -788,17 +830,19 @@ export const UNCEILINGED_ORDER_LEG_INSTRUMENT_TYPES: readonly string[] =
  * A published order-size ceiling as a number the check can compare against, or
  * `null` when the payload does not carry a usable one.
  *
- * Numeric STRINGS are accepted for exactly the reason `usableLegQuantity`
- * accepts them — the API sends and accepts decimal strings — so both sides of
- * the comparison speak one dialect. That symmetry is load-bearing: a quantity
- * side that parses `"100"` against a limit side that demands a JSON number turns
- * a string-typed ceiling into no ceiling at all for that leg, and the check then
- * reports nothing at all.
+ * Only a whole number is a ceiling: risk-parameters.md types every order-size
+ * field as an integer. A string of plain decimal digits is accepted, because
+ * the API sends and accepts numbers as strings and `usableLegQuantity` parses
+ * the quantity side the same way; a quantity side that parses `"100"` against a
+ * limit side that demands a JSON number turns a string-typed ceiling into no
+ * ceiling at all for that leg. Anything else `Number()` would also read is
+ * refused as unusable: `"0x10"` (16), `"1e3"` (1000), `""` (0, a hard "you may
+ * not trade"), a sign, or a fraction.
  *
  * Zero is usable and BINDING: an account capped at zero for an instrument class
  * may not trade it, and reading that as "no limit configured" would invert the
- * check. A negative or non-finite figure is not a ceiling at all and is
- * reported as unreadable rather than compared.
+ * check. A negative, fractional or non-finite figure is not a ceiling at all and
+ * is reported as unusable rather than compared.
  */
 function usableOrderSizeLimit(raw: unknown): number | null {
   let parsed: number;
@@ -806,13 +850,12 @@ function usableOrderSizeLimit(raw: unknown): number | null {
     parsed = raw;
   } else if (typeof raw === "string") {
     const trimmed = raw.trim();
-    // `Number("")` is 0, which would read as a hard "you may not trade".
-    if (trimmed.length === 0) return null;
+    if (!/^[0-9]+$/.test(trimmed)) return null;
     parsed = Number(trimmed);
   } else {
     return null;
   }
-  return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null;
 }
 
 /**
@@ -1409,11 +1452,16 @@ function probeRefusal(
  * Charged as a DEBT that cannot refuse — an exhausted bucket must not abandon a
  * submit whose token has already been consumed — and bounded by the advisory
  * budget, so a slow status read counts as a failed one.
+ *
+ * `leglessComponent` says a complex order carried a component with no legs (see
+ * hasLeglessComponent). Such an order counts as one that might open, here and at
+ * the closing-only gate.
  */
 export async function runAccountStateChecks(
   client: TastytradeClient,
   accountNumber: string,
   legs?: readonly OrderLeg[],
+  leglessComponent = false,
 ): Promise<{ warnings: string[]; ran: SanityCheckId[] }> {
   const warnings: string[] = [];
   const ran = new Set<SanityCheckId>();
@@ -1425,7 +1473,7 @@ export async function runAccountStateChecks(
   // happens, but a tool's pre-flight bills the tool's own bucket, not this one. Charged here so the ceiling governs it:
   // an unbilled request is a request the limiter does not know about.
   chargeUpstreamCallDebt({ rateKey: "trading_status" });
-  const mayOpen = mayOpenAny(legs);
+  const mayOpen = leglessComponent || mayOpenAny(legs);
   let rawStatus: unknown;
   try {
     rawStatus = await withAdvisoryBudget(
@@ -1538,7 +1586,7 @@ export async function runAccountStateChecks(
     }
     if (status["is-closing-only"]) {
       const openingLegs = legs.filter(mayOpenPosition);
-      if (openingLegs.length > 0) {
+      if (openingLegs.length > 0 || leglessComponent) {
         const hasFuture = openingLegs.some(
           (l) => instrumentTypeOf(l) === "Future",
         );
@@ -1551,7 +1599,11 @@ export async function runAccountStateChecks(
               "confirm that it closes a position, and futures orders are " +
               "refused on a closing-only account. Close the position on the " +
               "tastytrade platform instead."
-            : "Use a 'Buy to Close' / 'Sell to Close' action instead.",
+            : openingLegs.length === 0
+              ? "A component of this order carries no legs, so this server " +
+                "cannot confirm that the order only closes. Give every " +
+                "component its legs and run the dry-run again."
+              : "Use a 'Buy to Close' / 'Sell to Close' action instead.",
         });
       }
       warnings.push("Account is closing-only.");
@@ -1776,8 +1828,9 @@ function unscale(scaled: number): string {
  * proving it is a shape the checks can actually be run against.
  *
  * Thrown codes: `sanity_check_failed` for an order that was checked and failed,
- * `validation` for a leg quantity that could not be read at all (see
- * usableLegQuantity for why the distinction is deliberate).
+ * `validation` for a leg quantity that could not be read at all, or that is
+ * missing on a leg that might open (see usableLegQuantity for why the
+ * distinction is deliberate).
  */
 export async function runSanityChecks(
   client: TastytradeClient,
@@ -1824,9 +1877,11 @@ export async function runSanityChecks(
   // and that is settled before anything else — including before the limits are
   // fetched, so an unreadable quantity is refused even when the position-limit
   // endpoint is down and the loop below never runs. See usableLegQuantity: this
-  // is what stops a NaN comparison passing for a check.
+  // is what stops a NaN comparison passing for a check, and what refuses a leg
+  // that might open with no quantity at all.
   const legs = flattenLegs(args);
   const quantities = legs.map((leg, i) => usableLegQuantity(leg, i));
+  const leglessComponent = hasLeglessComponent(args);
 
   // 2b. Per-leg quantity vs. account position limits.
   //
@@ -1834,7 +1889,7 @@ export async function runSanityChecks(
   // and the tool pre-flight only charged for one of them. Bill it here, as a
   // debt that cannot refuse — see chargeUpstreamCallDebt.
   chargeUpstreamCallDebt();
-  const mayOpen = mayOpenAny(legs);
+  const mayOpen = leglessComponent || mayOpenAny(legs);
   let rawLimits: unknown;
   let limitsFetched = false;
   let limitsFailure: ProbeFailure | null = null;
@@ -1881,13 +1936,16 @@ export async function runSanityChecks(
   } else {
     // Fetched, readable and this account's, so the ceiling is applied to every
     // leg the payload publishes one for. The check is recorded as run after
-    // the loop, and only when no leg was skipped for want of a ceiling: a closing
-    // leg whose class has no usable ceiling went unchecked, and
-    // `checks_not_run` is the authoritative list of that.
+    // the loop, and only when no leg was skipped for want of a ceiling or of a
+    // quantity: a closing leg whose class has no usable ceiling, or that carries
+    // no quantity, went unchecked, and `checks_not_run` is the authoritative
+    // list of that.
     const limits = rawLimits as PositionLimit;
     // Reported once per distinct gap rather than once per leg: a four-leg
     // order missing one ceiling is one fact, not four.
     const unusableFields = new Set<OrderSizeField>();
+    // Closing legs with no quantity (an opening one was refused above).
+    const unsizedLegs: string[] = [];
     let sawCryptoLeg = false;
     // Instrument types the API publishes no order-size ceiling for, other than
     // crypto — which has its own long-standing wording below. Collected as a set
@@ -1897,9 +1955,11 @@ export async function runSanityChecks(
 
     for (let i = 0; i < legs.length; i++) {
       const qty = quantities[i];
-      // A Notional Market leg carries no quantity; nothing to compare.
-      if (qty === null) continue;
       const leg = legs[i];
+      if (qty === null) {
+        unsizedLegs.push(`${i} (${describeSymbol(leg.symbol)})`);
+        continue;
+      }
       const field = orderSizeFieldForLeg(leg);
       if (field === null) {
         const type = instrumentTypeOf(leg);
@@ -1930,7 +1990,15 @@ export async function runSanityChecks(
       }
     }
 
-    if (unusableFields.size === 0) ran.add("per_leg_order_size");
+    if (unusableFields.size === 0 && unsizedLegs.length === 0) {
+      ran.add("per_leg_order_size");
+    }
+    if (unsizedLegs.length > 0) {
+      warnings.push(
+        `Closing leg(s) ${unsizedLegs.join(", ")} carried no quantity, so they ` +
+          `were not checked against a per-order size ceiling — ${SERVER_SIDE_BACKSTOP}`,
+      );
+    }
     for (const field of unusableFields) {
       warnings.push(
         `Account position limits carry no usable "${field}", so the matching ` +
@@ -2046,9 +2114,15 @@ export async function runSanityChecks(
   collectDryRunWarnings(dry, warnings, upstreamNotes);
 
   // 5. Account state — the same helper, and the same hard block, the three
-  // legless routes run through runStoredDryRunChecks. `legs` is passed here and
-  // omitted there, which is the only difference between the two.
-  const state = await runAccountStateChecks(client, accountNumber, legs);
+  // legless routes run through runStoredDryRunChecks. `legs`, and whether a
+  // complex-order component had none, are passed here and omitted there, which
+  // is the only difference between the two.
+  const state = await runAccountStateChecks(
+    client,
+    accountNumber,
+    legs,
+    leglessComponent,
+  );
   warnings.push(...state.warnings);
   for (const id of state.ran) ran.add(id);
 

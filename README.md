@@ -345,15 +345,21 @@ The reason this project exists. In order of how much they protect you:
    names the checks that did **not** run, so an empty warning list can never be
    mistaken for a completed check. If the account's position limits or trading
    status cannot be read, the answer is not that account's record, a limits
-   record has no ceiling for an opening leg's instrument class (one of the four
-   classes the API publishes a ceiling for; crypto and the other classes with
-   none are not refused, and neither is an opening Notional Market leg, which
-   carries no quantity to compare), or a trading status does not carry a true or false
-   value for `is-frozen`, `is-closing-only` and `is-in-margin-call`, an order
-   that might open a position is refused. Replace,
-   edit and edit-complex requests carry no legs, so they are refused whenever
-   the trading status read fails. An order whose every leg is Buy to Close or
-   Sell to Close still goes ahead with a warning.
+   record has no ceiling for the instrument class of a leg that might open (one
+   of the four classes the API publishes a ceiling for: equity, equity option,
+   future and future option), or a trading status does not carry a true or
+   false value for `is-frozen`, `is-closing-only` and `is-in-margin-call`, an
+   order that might open a position is refused. A leg of a class with no
+   published ceiling (crypto, event contracts, fixed income, liquidity pools)
+   is not compared against one and is not refused for that, opening or
+   closing; the result's warnings say so. A leg that might open must carry a
+   quantity, and one without is refused: this server cannot place a Notional
+   Market order, the only kind sized without one. Replace, edit and
+   edit-complex requests carry no legs, so they are refused whenever the
+   trading status read fails. An order whose every leg is Buy to Close or Sell
+   to Close still goes ahead with a warning; a complex-order component with no
+   legs counts as one that might open. A closing leg with no quantity goes
+   ahead too, and the result lists the size check as not run.
 3. **Credential-destination guard.** The refresh token and client secret are only
    sent to a recognised tastytrade host, over a channel that encrypts them. An
    unrecognised host stops the server rather than warning it.
