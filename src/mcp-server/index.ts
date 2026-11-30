@@ -3835,7 +3835,8 @@ export class TastytradeMCPServer {
         }
       }
       // The provenance marker goes on before the size cap is measured, so the
-      // block it appends counts toward the limit: nothing is delivered over 1 MiB.
+      // block it appends counts toward the limit. The limit is on text and
+      // structuredContent bytes; `_meta` and wire escaping are not counted.
       // It is still the last thing added to the content, so the block is not
       // itself parsed, bounded, or mirrored.
       attachProvenance(result, boundedContent.tally);

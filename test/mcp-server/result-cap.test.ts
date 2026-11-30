@@ -100,6 +100,28 @@ describe("the limit", () => {
     );
   });
 
+  it("tells the truth about a dry run: no token was returned, not just 'nothing changed'", () => {
+    const refusal = resultCapRefusal(
+      { content: [text(1_048_577)] },
+      "tastytrade_dry_run_order",
+    );
+    expect(refusal?.hint).toBe(
+      "No order was placed or changed, and the confirmation token this dry run created was not returned, so it cannot be used; repeating the dry run unchanged will give the same answer. " +
+        GENERIC_CAP_HINT,
+    );
+  });
+
+  it("does not mention a token for an ordinary read", () => {
+    const refusal = resultCapRefusal(
+      { content: [text(1_048_577)] },
+      "tastytrade_get_accounts",
+    );
+    expect(refusal?.hint).toBe(
+      "The call made no change; repeating it unchanged will give the same answer. " +
+        GENERIC_CAP_HINT,
+    );
+  });
+
   it("applies the same line to a resource body", () => {
     expect(resourceCapRefusal("a".repeat(1_048_576))).toBeUndefined();
     const refusal = resourceCapRefusal("é".repeat(524_289));

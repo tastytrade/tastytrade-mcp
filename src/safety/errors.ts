@@ -53,8 +53,8 @@ export const TOOL_ERROR_CODES = [
   "request_cancelled",
   /**
    * A READ tool's result, or a resource read, was larger than one result may be, so
-   * it was not returned. The read itself succeeded and changed nothing; the hint
-   * names a narrower call. Never produced for a write or destructive tool, whose
+   * it was not returned. The call made no change (a dry run's confirmation token
+   * is not returned either); the hint names a narrower call. Never produced for a write or destructive tool, whose
    * change has already happened by the time its result is measured.
    */
   "result_too_large",

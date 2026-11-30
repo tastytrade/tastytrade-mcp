@@ -25,7 +25,11 @@ export const RESULT_LIMIT_BYTES = 1_048_576;
  * The bytes a tool result puts on the wire: every text block (the provenance
  * notice included, once it has been appended), plus the structured mirror of the
  * same payload. All are sent, so all count; measuring the text alone would let a
- * result of just under the limit double past it. `_meta` is not counted.
+ * result of just under the limit double past it. `_meta` is not counted, and
+ * neither is the JSON string escaping the message adds on the wire: the figure is
+ * UTF-8 bytes of the text and of the compact-JSON structured mirror, so what
+ * actually goes out can be somewhat larger (about 11% on a sample of short-key
+ * records).
  */
 export function measureToolResult(result: {
   content?: unknown;
@@ -126,6 +130,17 @@ export function capHintFor(toolName: string | undefined): string {
   return row?.hint ?? GENERIC_CAP_HINT;
 }
 
+/**
+ * The first sentence of the hint. A dry run minted its confirmation token before
+ * its result was measured, so "changed nothing" alone would leave out that a
+ * token exists: say that none was returned and so none can be used.
+ */
+function refusalLead(toolName: string | undefined): string {
+  return toolName?.startsWith("tastytrade_dry_run_")
+    ? "No order was placed or changed, and the confirmation token this dry run created was not returned, so it cannot be used; repeating the dry run unchanged will give the same answer."
+    : "The call made no change; repeating it unchanged will give the same answer.";
+}
+
 const withSeparators = (n: number): string => n.toLocaleString("en-US");
 
 /**
@@ -145,9 +160,7 @@ export function resultTooLargeError(
     code: "result_too_large",
     message: `The result is ${withSeparators(bytes)} bytes, over the ${withSeparators(RESULT_LIMIT_BYTES)}-byte (1 MiB) limit for one ${what}, so it was not returned.`,
     retryable: false,
-    hint:
-      `The read itself worked and changed nothing; repeating it unchanged will give the same answer. ` +
-      capHintFor(toolName),
+    hint: `${refusalLead(toolName)} ${capHintFor(toolName)}`,
   };
 }
 
