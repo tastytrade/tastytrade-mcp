@@ -352,7 +352,14 @@ The reason this project exists. In order of how much they protect you:
 5. **Bounded, attributed output.** Everything the broker wrote is nested under an
    `upstream` member and marked as untrusted external content, bounded in size
    and stripped of display-hostile codepoints, so it cannot impersonate this
-   server's own fields.
+   server's own fields. A read tool's result, and a resource read, is also
+   limited to 1 MiB (1,048,576 bytes), counted as the UTF-8 bytes of the text
+   blocks (including the provenance notice) plus the compact JSON of
+   `structuredContent`. `_meta` and the escaping added on the wire are not
+   counted, so a result near the limit can go out roughly 10% larger. Past the
+   limit the call fails with `result_too_large` and a hint naming a narrower
+   call. Write and destructive results are never limited, because the change has
+   already happened by then.
 
 ### Order attribution
 
