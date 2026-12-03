@@ -62,6 +62,11 @@
  */
 
 import { TastytradeClient } from "../api-client.js";
+import {
+  HTTP_TIMEOUT_ENV_VAR,
+  HTTP_WALL_CLOCK_ENV_VAR,
+  MAX_RESPONSE_BYTES_ENV_VAR,
+} from "../oauth-client.js";
 import { boundedText } from "./bounded-text.js";
 import {
   adaptError,
@@ -749,6 +754,16 @@ function usableLegQuantity(leg: OrderLeg, index: number): number | null {
 }
 
 /**
+ * The quantity half of runSanityChecks, for the submit routes to call before
+ * they spend the confirmation token. It reads only the order body, so a
+ * refusal here leaves the token unspent. runSanityChecks still makes the same
+ * check for any caller that skips this.
+ */
+export function assertUsableLegQuantities(body: OutboundOrderBody): void {
+  flattenLegs(body).forEach((leg, i) => usableLegQuantity(leg, i));
+}
+
+/**
  * Which published order-size ceiling a leg is measured against, or `null` when
  * the API publishes none for that instrument class.
  *
@@ -1351,6 +1366,19 @@ function probeHint(
   }
   const cause = failure.cause;
   const adapted = adaptError(cause);
+  // A finished `network` error is one of this server's own HTTP limits firing,
+  // or the token grant's connection failing. Its own hint is not passed on: a
+  // grant failure's says repeating the call is safe, and here it is not.
+  if (isToolErrorException(cause) && adapted.code === "network") {
+    return (
+      `The read stopped before a full answer arrived: the connection failed or ` +
+      `hit one of this server's own limits (${HTTP_TIMEOUT_ENV_VAR}, ` +
+      `${HTTP_WALL_CLOCK_ENV_VAR}, ${MAX_RESPONSE_BYTES_ENV_VAR}). Run the ` +
+      `matching dry_run_* tool again later for a fresh token, and if it fails ` +
+      `the same way, check TASTYTRADE_API_URL and those limits. ` +
+      CLOSING_ORDERS_STILL_GO
+    );
+  }
   if (adapted.retryable) {
     const wait = retryAfterMs === undefined ? "" : ` (after ${retryAfterMs}ms)`;
     return (
@@ -1378,9 +1406,9 @@ function probeHint(
   }
   if (adapted.code === "not_found") {
     return (
-      `tastytrade has no ${what} record for this account, so it cannot be ` +
-      `checked or placed through this server. A new dry-run will not change ` +
-      `that. ${CLOSING_ORDERS_STILL_GO}`
+      `tastytrade has no ${what} record for this account, so an order that ` +
+      `might open a position cannot be placed through this server. A new ` +
+      `dry-run will not change that. ${CLOSING_ORDERS_STILL_GO}`
     );
   }
   if (status !== undefined) {

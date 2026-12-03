@@ -86,6 +86,7 @@ import { PACKAGE_VERSION } from "../version.js";
 import { MARKET_DATA_TYPE_PARAMS } from "../enums.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import {
+  assertUsableLegQuantities,
   runSanityChecks,
   runStoredDryRunChecks,
   isCleanDryRun,
@@ -5142,6 +5143,7 @@ export class TastytradeMCPServer {
         const quantityError = validateLegQuantities(args.legs);
         if (quantityError) return legQuantityRefusal(quantityError);
         const orderBody = buildOrderBody(args);
+        assertUsableLegQuantities(orderBody);
         const tokenEntry = consumeToken(
           args.confirmation_token,
           "place_order",
@@ -5521,6 +5523,7 @@ export class TastytradeMCPServer {
         const quantityError = validateComplexLegQuantities(args);
         if (quantityError) return legQuantityRefusal(quantityError);
         const body = buildComplexOrderBody(args);
+        assertUsableLegQuantities(body as OutboundOrderBody);
         const tokenEntry = consumeToken(
           args.confirmation_token,
           "place_complex_order",

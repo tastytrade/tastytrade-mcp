@@ -19,7 +19,10 @@ import { describe, it, expect, beforeEach, afterEach } from "@jest/globals";
 import { createHarness, callOk } from "./harness.js";
 import type { Harness, Route } from "./harness.js";
 import { _resetRateLimitsForTest } from "../../src/safety/rate-limit.js";
-import { _resetTokensForTest } from "../../src/safety/confirmation.js";
+import {
+  _resetTokensForTest,
+  _tokenCountForTest,
+} from "../../src/safety/confirmation.js";
 import { toolError } from "../../src/safety/errors.js";
 import type { ToolError } from "../../src/safety/errors.js";
 
@@ -379,6 +382,98 @@ describe("a position-limit record for another account", () => {
 });
 
 // ===========================================================================
+// T3b. A complete record that carries no account-number at all
+// ===========================================================================
+
+describe("a complete record with no account-number", () => {
+  // Every ceiling and flag is present, so the only thing wrong with each
+  // record is that it does not say whose it is.
+  const unnamed = (
+    record: Record<string, unknown>,
+  ): Record<string, unknown> => {
+    const copy = { ...record };
+    delete copy["account-number"];
+    return copy;
+  };
+  const UNNAMED_LIMITS = unnamed(ALL_LIMITS);
+  const UNNAMED_STATUS = unnamed(CLEAN_STATUS);
+
+  it("sends an opening order when both records name the account", async () => {
+    // Control: the refusals below differ from this only in the missing number.
+    h = await createHarness({
+      routes: routes(healthy(ALL_LIMITS), healthy(CLEAN_STATUS)),
+    });
+    const token = await tokenFor(h, "tastytrade_dry_run_order", OPENING);
+    const res = await call(h, "tastytrade_place_order", {
+      ...OPENING,
+      confirmation_token: token,
+    });
+
+    expect(res.isError).toBe(false);
+    expect(orderPosts(h)).toHaveLength(1);
+  });
+
+  it("refuses an opening order on a limits record with no account-number", async () => {
+    h = await createHarness({
+      routes: routes(healthy(UNNAMED_LIMITS), healthy(CLEAN_STATUS)),
+    });
+    const err = await refusedPlace(h);
+
+    expect(err.message).toContain("position limits");
+    expect(err.message).toContain("did not name this account");
+    expect(err.hint?.endsWith(CLOSING_SENTENCE)).toBe(true);
+    expect(orderPosts(h)).toHaveLength(0);
+  });
+
+  it("sends a closing order on a limits record with no account-number, with the warning", async () => {
+    h = await createHarness({
+      routes: routes(healthy(UNNAMED_LIMITS), healthy(CLEAN_STATUS)),
+    });
+    const res = await placedClosing(h);
+
+    expect(res.sanity_warnings).toContain(
+      "Account position limits did not name this account, so no per-leg " +
+        "order-size ceiling could be applied — relying on server-side enforcement.",
+    );
+    expect(res.checks_not_run).toContain("per_leg_order_size");
+    expect(orderPosts(h)).toHaveLength(1);
+  });
+
+  it("refuses an opening order on a trading status with no account-number", async () => {
+    h = await createHarness({
+      routes: routes(healthy(ALL_LIMITS), healthy(UNNAMED_STATUS)),
+    });
+    const err = await refusedPlace(h);
+
+    expect(err.message).toContain("trading status");
+    expect(err.message).toContain("did not name this account");
+    expect(err.hint?.endsWith(CLOSING_SENTENCE)).toBe(true);
+    expect(orderPosts(h)).toHaveLength(0);
+  });
+
+  it("sends a closing order on a trading status with no account-number, with the warning", async () => {
+    h = await createHarness({
+      routes: routes(healthy(ALL_LIMITS), healthy(UNNAMED_STATUS)),
+    });
+    const res = await placedClosing(h);
+
+    expect(
+      res.sanity_warnings.some((w) =>
+        w.startsWith("Account trading status did not name this account"),
+      ),
+    ).toBe(true);
+    expect(res.checks_not_run).toEqual(
+      expect.arrayContaining([
+        "account_frozen",
+        "account_closing_only",
+        "account_margin_call",
+      ]),
+    );
+    expect(orderPosts(h)).toHaveLength(1);
+  });
+});
+
+// ===========================================================================
 // T4. What the hint says, by cause
 // ===========================================================================
 
@@ -391,6 +486,9 @@ describe("the hint on a refused order names the cause", () => {
     const err = await refusedPlace(h);
 
     expect(err.hint).toContain("will not change");
+    expect(err.hint).toContain(
+      "an order that might open a position cannot be placed",
+    );
     expect(err.hint).not.toContain("transient");
     expect(err.hint?.endsWith(CLOSING_SENTENCE)).toBe(true);
     expect(err.upstream).toEqual({ status: 404 });
@@ -423,6 +521,38 @@ describe("the hint on a refused order names the cause", () => {
     expect(err.hint).not.toContain("TASTYTRADE_REFRESH_TOKEN");
     expect(err.hint).not.toContain("transient");
     expect(err.hint?.endsWith(CLOSING_SENTENCE)).toBe(true);
+  });
+
+  it.each([
+    ["the client's own timeout", "ECONNABORTED"],
+    ["the client's own wall-clock limit", "ERR_CANCELED"],
+  ])(
+    "names this server's limits on %s, and does not call it transient",
+    async (_label, code) => {
+      h = await createHarness({
+        routes: limitsFailing({ networkError: code }),
+      });
+      const err = await refusedPlace(h);
+
+      expect(err.message).toContain("(no HTTP response)");
+      expect(err.hint).toContain("TASTYTRADE_HTTP_TIMEOUT_MS");
+      expect(err.hint).toContain("TASTYTRADE_HTTP_WALL_CLOCK_MS");
+      expect(err.hint).toContain("TASTYTRADE_MAX_RESPONSE_BYTES");
+      expect(err.hint).toContain("TASTYTRADE_API_URL");
+      expect(err.hint).not.toContain("transient");
+      expect(err.hint?.endsWith(CLOSING_SENTENCE)).toBe(true);
+    },
+  );
+
+  it("still calls a connection reset transient", async () => {
+    // Control: a raw transport error is not one of the client's finished ones.
+    h = await createHarness({
+      routes: limitsFailing({ networkError: "ECONNRESET" }),
+    });
+    const err = await refusedPlace(h);
+
+    expect(err.hint).toContain("transient");
+    expect(err.hint).not.toContain("TASTYTRADE_MAX_RESPONSE_BYTES");
   });
 
   it("gives any other status a neutral hint", async () => {
@@ -674,6 +804,70 @@ describe("an order leg with no quantity", () => {
       expect(orderPosts(h)).toHaveLength(0);
     },
   );
+
+  it("refuses an opening leg before the token is spent", async () => {
+    h = await createHarness({
+      routes: routes(healthy(ALL_LIMITS), healthy(CLEAN_STATUS)),
+    });
+    const args = noQuantity("Buy to Open");
+    const token = await tokenFor(h, "tastytrade_dry_run_order", args);
+    const before = h.requests.length;
+    const res = await call(h, "tastytrade_place_order", {
+      ...args,
+      confirmation_token: token,
+    });
+
+    expect((res.body as unknown as ToolError).code).toBe("validation");
+    // Refused before either account record was read.
+    expect(h.requests.slice(before)).toEqual([]);
+    expect(_tokenCountForTest()).toBe(1);
+    // The token is still live: a changed order is refused for not matching
+    // it, not for having no token.
+    const changed = await call(h, "tastytrade_place_order", {
+      ...OPENING,
+      confirmation_token: token,
+    });
+    const err = changed.body as unknown as ToolError;
+    expect(err.code).toBe("confirmation_expired");
+    expect(err.message).toContain("Order parameters changed since dry-run");
+    expect(orderPosts(h)).toHaveLength(0);
+  });
+
+  it("refuses an opening leg of a complex order before the token is spent", async () => {
+    h = await createHarness({
+      routes: routes(healthy(ALL_LIMITS), healthy(CLEAN_STATUS)),
+    });
+    const args = complexArgs("Buy to Open");
+    const [child] = args.orders as Array<Record<string, unknown>>;
+    const noQty = {
+      ...args,
+      orders: [
+        {
+          ...child,
+          legs: [
+            {
+              symbol: "AAPL",
+              instrument_type: "Equity",
+              action: "Buy to Open",
+            },
+          ],
+        },
+      ],
+    };
+    const token = await tokenFor(h, "tastytrade_dry_run_complex_order", noQty);
+    const res = await call(h, "tastytrade_place_complex_order", {
+      ...noQty,
+      confirmation_token: token,
+    });
+
+    const err = res.body as unknown as ToolError;
+    expect(err.code).toBe("validation");
+    expect(err.message).toContain(
+      "might open a position and carries no quantity",
+    );
+    expect(_tokenCountForTest()).toBe(1);
+    expect(liveWrites(h)).toEqual([]);
+  });
 
   it("sends a closing leg, says it was not size-checked, and lists per_leg_order_size", async () => {
     h = await createHarness({

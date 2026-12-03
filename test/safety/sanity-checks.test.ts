@@ -24,6 +24,7 @@ import {
   type OutboundOrderBody,
 } from "../../src/safety/sanity-checks.js";
 import { isToolErrorException } from "../../src/safety/errors.js";
+import { adaptRequestFailure } from "../../src/api-client.js";
 import type { TastytradeClient } from "../../src/api-client.js";
 
 const REPO_ROOT = path.resolve(
@@ -3580,5 +3581,37 @@ describe("runSanityChecks — a failed account read decides on the legs", () => 
       cleanDryRun,
     );
     expect(res.warnings).toContain("Account is closing-only.");
+  });
+});
+
+describe("runSanityChecks — a read this server's own size limit stopped", () => {
+  it("names the limits in the hint and does not call it transient", async () => {
+    // Built by the API client's own error path, so the cause is exactly the
+    // finished error a real oversized reply produces.
+    const sizeBound = adaptRequestFailure(
+      {
+        code: "ERR_BAD_RESPONSE",
+        message: "maxContentLength size of 1024 exceeded",
+        config: { method: "get", url: `/accounts/${ACCT}/position-limit` },
+      },
+      10_000,
+    );
+    expect(isToolErrorException(sizeBound)).toBe(true);
+    const client = {
+      ...makeClient(),
+      getPositionLimit: jest.fn(async () => {
+        throw sizeBound;
+      }),
+    } as unknown as TastytradeClient;
+
+    const e = await captureRejection(
+      runSanityChecks(client, ACCT, equityLeg(1), cleanDryRun),
+    );
+    if (!isToolErrorException(e))
+      throw new Error("expected ToolErrorException");
+    expect(e.toolError.code).toBe("sanity_check_failed");
+    expect(e.toolError.hint).toContain("TASTYTRADE_MAX_RESPONSE_BYTES");
+    expect(e.toolError.hint).toContain("TASTYTRADE_API_URL");
+    expect(e.toolError.hint).not.toContain("transient");
   });
 });
