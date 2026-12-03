@@ -15,8 +15,10 @@ import type { ToolError } from "./safety/errors.js";
 /**
  * How long in-flight calls may keep running after the first signal.
  *
- * A fixed 8 seconds, so that the drain, the output flush and the exit log fit
- * inside Docker's default 10 second stop timeout. An order normally comes back
+ * A fixed 8 seconds, so that the drain, the output flush
+ * ({@link SHUTDOWN_FLUSH_MS}) and the exit log fit inside Docker's default 10
+ * second stop timeout, even when the client has stopped reading stdout and the
+ * flush runs to its limit. An order normally comes back
  * in well under a second. The bound is NOT tied to the HTTP timeouts and does
  * not wait out a request on the wire: a request is bounded by the HTTP client's
  * socket inactivity timeout (30 s by default, `TASTYTRADE_HTTP_TIMEOUT_MS`) and
@@ -26,6 +28,13 @@ import type { ToolError } from "./safety/errors.js";
  * its outcome is unknown (see {@link installShutdownHandlers}).
  */
 export const SHUTDOWN_DRAIN_MS = 8_000;
+
+/**
+ * How long closing waits, after the drain, for stdout to take what has been
+ * written. A client that is reading takes it in milliseconds; one that has
+ * stopped reading must not hold the exit past Docker's stop timeout.
+ */
+export const SHUTDOWN_FLUSH_MS = 1_000;
 
 /** What a call that is not a registered tool is listed as. Never the caller's text. */
 export const UNRECOGNISED_TOOL = "(unrecognised tool name)";

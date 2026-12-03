@@ -84,6 +84,7 @@ import { PACKAGE_VERSION } from "../version.js";
 import {
   InFlight,
   OwedResponses,
+  SHUTDOWN_FLUSH_MS,
   UNRECOGNISED_TOOL,
   installShutdownHandlers,
   shuttingDownRefusal,
@@ -3219,14 +3220,14 @@ export interface RunIo {
 
 /**
  * Resolve once everything written to `output` so far has been processed, or after
- * two seconds if it has not (a client that has stopped reading must not hold the
- * exit). An empty write is queued behind the earlier ones, so its callback is the
- * signal. Never rejects.
+ * `SHUTDOWN_FLUSH_MS` if it has not (a client that has stopped reading must not
+ * hold the exit). An empty write is queued behind the earlier ones, so its
+ * callback is the signal. Never rejects.
  */
 async function flushWrites(output: Writable): Promise<void> {
   if (output.destroyed || output.writableEnded) return;
   await new Promise<void>((resolve) => {
-    const timer = setTimeout(resolve, 2000);
+    const timer = setTimeout(resolve, SHUTDOWN_FLUSH_MS);
     timer.unref();
     const done = (): void => {
       clearTimeout(timer);

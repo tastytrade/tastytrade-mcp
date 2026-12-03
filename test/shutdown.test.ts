@@ -10,6 +10,7 @@ import {
   InFlight,
   OwedResponses,
   SHUTDOWN_DRAIN_MS,
+  SHUTDOWN_FLUSH_MS,
   installShutdownHandlers,
   shuttingDownRefusal,
 } from "../src/shutdown.js";
@@ -305,6 +306,8 @@ describe("installShutdownHandlers", () => {
     await flush();
     expect(calls).toEqual([`beginShutdown(${SHUTDOWN_DRAIN_MS})`]);
     expect(SHUTDOWN_DRAIN_MS).toBe(8_000);
+    // Drain plus flush must leave time to log and exit inside Docker's 10 s.
+    expect(SHUTDOWN_DRAIN_MS + SHUTDOWN_FLUSH_MS).toBeLessThanOrEqual(9_000);
     expect(exit).not.toHaveBeenCalled();
 
     settle({ drained: true });
