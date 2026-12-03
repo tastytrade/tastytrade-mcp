@@ -589,6 +589,9 @@ describe("prototype pollution through the translation seam", () => {
     expect(reply.result.isError).toBe(true);
     const payload = JSON.parse(reply.result.content[0].text) as ToolError;
     expect(payload.code).toBe("validation");
+    expect(payload.message).toContain(
+      `nest more than ${MAX_ARGUMENT_DEPTH} levels deep`,
+    );
     expect(upstream).toEqual([]);
     stdin.end();
   });
@@ -630,8 +633,8 @@ describe("prototype pollution through the translation seam", () => {
     expectNoPrototypePollution();
   });
 
-  // This `constructor` value passes the SDK's argument validation under both
-  // zod versions, so the refusal has to be the server's.
+  // This `constructor` value passes the SDK's argument validation, so the
+  // refusal has to be the server's.
   it.each([
     ["constructor", { constructor: { prototype: { isPrototypeOf: 1 } } }],
     ["prototype", { prototype: { x: 1 } }],
