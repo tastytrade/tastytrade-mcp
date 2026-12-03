@@ -356,7 +356,9 @@ The reason this project exists. In order of how much they protect you:
 
 On SIGTERM or SIGINT the server starts no new tool call (it answers
 `request_cancelled` and sends nothing), refuses a submit that has not yet gone
-out, lets the calls already running finish for up to 8 seconds, then exits. A
+out (unless it is already waiting on a token refresh, in which case it is sent
+and drained like any running call), lets the calls already running finish for up
+to 8 seconds, then exits. A
 second signal exits at once, with code 1. A confirmation token does not survive a
 restart, so run the matching `dry_run_*` tool again after one.
 
