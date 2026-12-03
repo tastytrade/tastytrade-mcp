@@ -91,6 +91,17 @@ describe("InFlight", () => {
     });
   });
 
+  it("does not let the bound's timer hold the process open", () => {
+    const timers = jest.spyOn(globalThis, "setTimeout");
+    const flight = new InFlight();
+    const release = flight.admit();
+    void flight.drain(5000);
+    expect(timers).toHaveBeenCalledTimes(1);
+    const timer = timers.mock.results[0]?.value as NodeJS.Timeout;
+    expect(timer.hasRef()).toBe(false);
+    release?.();
+  });
+
   it("names the calls still open at the bound, and not the ones that finished", async () => {
     jest.useFakeTimers();
     const flight = new InFlight();
