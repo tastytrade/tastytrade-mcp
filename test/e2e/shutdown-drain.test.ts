@@ -187,7 +187,10 @@ describe("a submit that has not yet been sent when shutdown begins", () => {
     const err = errorOf(res);
     expect(err.code).toBe("request_cancelled");
     expect(err.retryable).toBe(false);
-    expect(err.message).toContain("shutting down");
+    // The pre-submit check's own wording, not the refusal a new call gets.
+    expect(err.message).toBe(
+      "This server began shutting down before the order was sent, so it was NOT sent and no order was created or changed.",
+    );
     expect(posts(h)).toEqual([]);
     await expect(drain).resolves.toEqual({ drained: true });
   });

@@ -43,13 +43,6 @@ const UNNAMED_CALL: RunningCall = {
   mayChangeAccount: false,
 };
 
-/**
- * The reason the server's shutdown signal is aborted with, so a pre-submit check
- * can tell "the server is stopping" from "the caller went away" on a signal that
- * combines the two.
- */
-export const SHUTDOWN_ABORT_REASON = Symbol("tastytrade-mcp.shutdown");
-
 /** How a drain ended. */
 export type DrainOutcome =
   | { drained: true }

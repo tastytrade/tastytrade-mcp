@@ -84,7 +84,6 @@ import { PACKAGE_VERSION } from "../version.js";
 import {
   InFlight,
   OwedResponses,
-  SHUTDOWN_ABORT_REASON,
   UNRECOGNISED_TOOL,
   installShutdownHandlers,
   shuttingDownRefusal,
@@ -515,9 +514,8 @@ export function validateComplexLegQuantities(
  * is irreducible, and api-client's unknown-outcome envelope is the right way to
  * describe a request already on the wire.
  *
- * The same check covers the server being told to stop: `signal` combines the
- * caller's with the shutdown signal, which is aborted with
- * {@link SHUTDOWN_ABORT_REASON} to select the shutdown wording. On stdio a stop
+ * The same check covers the server being told to stop: `shuttingDown` is the
+ * server's own state, read here rather than folded into `signal`. On stdio a stop
  * signal means the client is leaving, so an order it would never hear about is
  * not started.
  *
@@ -527,10 +525,11 @@ export function validateComplexLegQuantities(
  */
 function assertCallerStillWaiting(
   signal: AbortSignal | undefined,
+  shuttingDown: boolean,
   what: string,
 ): void {
-  if (signal?.aborted !== true) return;
-  if (signal.reason === SHUTDOWN_ABORT_REASON) {
+  if (signal?.aborted !== true) {
+    if (!shuttingDown) return;
     // Told to stop (SIGTERM / SIGINT) during the pre-submit checks.
     throw toolError({
       code: "request_cancelled",
@@ -3279,11 +3278,10 @@ export class TastytradeMCPServer {
   /** Waits for what `run()` has written to its output to be accepted. Set by `run()`. */
   private flushOutput: (() => Promise<void>) | undefined;
   /**
-   * Aborted, with {@link SHUTDOWN_ABORT_REASON}, when shutdown begins. Handed to
-   * every call alongside the caller's own signal, so a submit that has not yet
-   * been sent is refused rather than started.
+   * Set when shutdown begins. A submit still in its pre-submit checks reads it
+   * (see `assertCallerStillWaiting`) and is refused rather than sent.
    */
-  private readonly shutdownController = new AbortController();
+  private shuttingDown = false;
 
   /**
    * @param config      Explicit configuration. Omit to read the environment.
@@ -3792,15 +3790,7 @@ export class TastytradeMCPServer {
     // response has been written (see OwedResponses), unless the call throws before
     // returning, in which case the SDK answers with an error and `sent` releases it.
     try {
-      return await this.runToolCall(
-        name,
-        args,
-        AbortSignal.any(
-          signal
-            ? [signal, this.shutdownController.signal]
-            : [this.shutdownController.signal],
-        ),
-      );
+      return await this.runToolCall(name, args, signal);
     } finally {
       this.owedResponses.hold(requestId, release, signal);
     }
@@ -3810,7 +3800,7 @@ export class TastytradeMCPServer {
   private async runToolCall(
     name: string,
     args: any,
-    signal: AbortSignal,
+    signal?: AbortSignal,
   ): Promise<any> {
     // lookupRegistered, not TOOL_ANNOTATIONS[name]: a bare index answers for
     // `toString` / `constructor` / `__proto__` with an Object.prototype member,
@@ -5286,7 +5276,7 @@ export class TastytradeMCPServer {
           orderBody,
           tokenEntry.dryRunResult as any,
         );
-        assertCallerStillWaiting(signal, "the order");
+        assertCallerStillWaiting(signal, this.shuttingDown, "the order");
         const sent = await sendAfterTokenSpent(() =>
           this.client.placeOrder(args.account_number, orderBody),
         );
@@ -5483,7 +5473,7 @@ export class TastytradeMCPServer {
           args.account_number,
           tokenEntry.dryRunResult,
         );
-        assertCallerStillWaiting(signal, "the order edit");
+        assertCallerStillWaiting(signal, this.shuttingDown, "the order edit");
         const sent = await sendAfterTokenSpent(() =>
           this.client.editOrder(
             args.account_number,
@@ -5539,7 +5529,11 @@ export class TastytradeMCPServer {
           args.account_number,
           tokenEntry.dryRunResult,
         );
-        assertCallerStillWaiting(signal, "the order replacement");
+        assertCallerStillWaiting(
+          signal,
+          this.shuttingDown,
+          "the order replacement",
+        );
         const sent = await sendAfterTokenSpent(() =>
           this.client.replaceOrder(args.account_number, args.order_id, body),
         );
@@ -5665,7 +5659,11 @@ export class TastytradeMCPServer {
           body as OutboundOrderBody,
           tokenEntry.dryRunResult as any,
         );
-        assertCallerStillWaiting(signal, "the complex order");
+        assertCallerStillWaiting(
+          signal,
+          this.shuttingDown,
+          "the complex order",
+        );
         const sent = await sendAfterTokenSpent(() =>
           this.client.placeComplexOrder(args.account_number, body),
         );
@@ -5755,7 +5753,11 @@ export class TastytradeMCPServer {
           args.account_number,
           tokenEntry.dryRunResult,
         );
-        assertCallerStillWaiting(signal, "the complex-order edit");
+        assertCallerStillWaiting(
+          signal,
+          this.shuttingDown,
+          "the complex-order edit",
+        );
         const sent = await sendAfterTokenSpent(() =>
           this.client.editComplexOrder(
             args.account_number,
@@ -6476,7 +6478,7 @@ export class TastytradeMCPServer {
    * interrupted: cutting it off would leave its outcome unknown.
    */
   beginShutdown(ms: number): Promise<DrainOutcome> {
-    this.shutdownController.abort(SHUTDOWN_ABORT_REASON);
+    this.shuttingDown = true;
     return this.inFlight.drain(ms);
   }
 
