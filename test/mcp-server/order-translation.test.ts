@@ -305,8 +305,9 @@ describe("provenance is discoverable from the read side", () => {
   /**
    * Setting `source` on submit is only half of "we can tell where an order came
    * from". The other half is that somebody reading orders back knows the field
-   * exists and what value to look for. `source` is the only provenance the read
-   * side carries, so the note is pinned per tool rather than trusted.
+   * exists and what value to look for. `source` and `external-identifier` are
+   * the only provenance the read side carries, so the note is pinned per tool
+   * rather than trusted.
    */
   const ORDER_READS = [
     "tastytrade_search_orders",
@@ -323,8 +324,14 @@ describe("provenance is discoverable from the read side", () => {
     const description = TOOL_METADATA[name]?.description ?? "";
     expect(description).toContain("PROVENANCE:");
     expect(description).toContain("tastytrade-mcp/<version>");
-    // And the read side is described as carrying `source` only.
-    expect(description).toMatch(/only provenance the read side carries/);
+    // And the read side is described as carrying `source` and the caller's
+    // identifier, which is absent when none was sent.
+    expect(description).toContain(
+      "`source` and `external-identifier` are the only provenance the read side carries",
+    );
+    expect(description).toMatch(
+      /`external-identifier` is echoed when the order was placed with one, and absent otherwise/,
+    );
   });
 
   it("names a value that matches what the builders actually send", () => {
