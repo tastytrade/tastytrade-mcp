@@ -377,7 +377,7 @@ describe("a call that is running when the signal arrives, through close()", () =
     const dry = (await callOk(h, "tastytrade_dry_run_order", args)) as {
       confirmation_token: string;
     };
-    // The production bound is 30 s; this run uses 100 ms of it so the order is
+    // The production bound is 8 s; this run uses 100 ms of it so the order is
     // still on the wire when it ends. Everything else is the real sequence.
     const realBegin = h.server.beginShutdown.bind(h.server);
     jest

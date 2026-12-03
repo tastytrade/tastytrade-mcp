@@ -130,7 +130,7 @@ describe("run() with a call in flight when SIGTERM arrives", () => {
   it("exits 0 promptly when the client cancels the running call during the drain, with no response for it", async () => {
     // The SDK sends no response for a cancelled request, so only the request's own
     // abort signal can release the call's slot. If the drain were not told about the
-    // abort, it would wait out its 30 second bound and exit 1.
+    // abort, it would wait out its 8 second bound and exit 1.
     const stdout = new PassThrough();
     let written = "";
     stdout.on("data", (chunk) => (written += chunk));

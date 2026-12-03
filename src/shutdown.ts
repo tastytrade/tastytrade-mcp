@@ -15,17 +15,17 @@ import type { ToolError } from "./safety/errors.js";
 /**
  * How long in-flight calls may keep running after the first signal.
  *
- * A fixed 30 seconds. It is the same length as the HTTP client's default socket
- * (inactivity) timeout, but it is NOT tied to the HTTP timeouts and does not wait
- * out a request on the wire: a request is only bounded by the per-request wall
- * clock, which defaults to three times the socket timeout (90 s) and rises with
- * `TASTYTRADE_HTTP_TIMEOUT_MS`. A slow broker can therefore still hold a call
- * when this bound ends. The process then exits anyway and logs which tools were
- * still running, and, for one that can change the account, that its outcome is
- * unknown (see {@link installShutdownHandlers}). The supervisor's stop timeout
- * has to be longer than this; the README gives the number.
+ * A fixed 8 seconds, so that the drain, the output flush and the exit log fit
+ * inside Docker's default 10 second stop timeout. An order normally comes back
+ * in well under a second. The bound is NOT tied to the HTTP timeouts and does
+ * not wait out a request on the wire: a request is bounded by the HTTP client's
+ * socket inactivity timeout (30 s by default, `TASTYTRADE_HTTP_TIMEOUT_MS`) and
+ * its per-request wall clock (three times that). A slow broker can therefore
+ * still hold a call when this bound ends. The process then exits anyway and logs
+ * which tools were still running, and, for one that can change the account, that
+ * its outcome is unknown (see {@link installShutdownHandlers}).
  */
-export const SHUTDOWN_DRAIN_MS = 30_000;
+export const SHUTDOWN_DRAIN_MS = 8_000;
 
 /** What a call that is not a registered tool is listed as. Never the caller's text. */
 export const UNRECOGNISED_TOOL = "(unrecognised tool name)";

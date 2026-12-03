@@ -262,16 +262,16 @@ describe("installShutdownHandlers", () => {
     send("SIGTERM");
     await flush();
     expect(calls).toEqual([`beginShutdown(${SHUTDOWN_DRAIN_MS})`]);
-    expect(SHUTDOWN_DRAIN_MS).toBe(30_000);
+    expect(SHUTDOWN_DRAIN_MS).toBe(8_000);
     expect(exit).not.toHaveBeenCalled();
 
     settle({ drained: true });
     await flush();
-    expect(calls).toEqual(["beginShutdown(30000)", "close", "exit(0)"]);
+    expect(calls).toEqual(["beginShutdown(8000)", "close", "exit(0)"]);
     expect(logs).toHaveLength(2);
     expect(logs[0]).toContain("SIGTERM");
     expect(logs[0]).toContain("2 tool call(s) in flight");
-    expect(logs[0]).toContain("30000");
+    expect(logs[0]).toContain("waiting up to 8000 ms");
   });
 
   it("exits 1 when calls were still running at the bound", async () => {
@@ -285,7 +285,7 @@ describe("installShutdownHandlers", () => {
       calls: [{ tool: "tastytrade_get_balances", mayChangeAccount: false }],
     });
     await flush();
-    expect(calls).toEqual(["beginShutdown(30000)", "close", "exit(1)"]);
+    expect(calls).toEqual(["beginShutdown(8000)", "close", "exit(1)"]);
     expect(logs).toHaveLength(2);
     expect(logs[1]).toBe(
       "[tastytrade-mcp] shutdown: 1 tool call(s) still running at the bound; exiting anyway (tastytrade_get_balances)",
@@ -350,7 +350,7 @@ describe("installShutdownHandlers", () => {
     send("SIGTERM");
     settle({ drained: true });
     await flush();
-    expect(calls).toEqual(["beginShutdown(30000)", "exit(0)"]);
+    expect(calls).toEqual(["beginShutdown(8000)", "exit(0)"]);
   });
 
   it("exits 1 when the drain itself fails", async () => {
@@ -362,7 +362,7 @@ describe("installShutdownHandlers", () => {
     send("SIGTERM");
     failDrain(new Error("boom"));
     await flush();
-    expect(calls).toEqual(["beginShutdown(30000)", "close", "exit(1)"]);
+    expect(calls).toEqual(["beginShutdown(8000)", "close", "exit(1)"]);
     expect(logs[1]).toBe(
       "[tastytrade-mcp] shutdown: 1 tool call(s) still running at the bound; exiting anyway (tastytrade_cancel_order)",
     );
