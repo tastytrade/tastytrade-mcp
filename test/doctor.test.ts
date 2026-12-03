@@ -1122,12 +1122,62 @@ describe("check 5: refresh-token claims", () => {
     );
   });
 
-  it("only warns when the issuer host is an unreachable alias of the same environment", () => {
-    // Exactly the observed case: iss names api.sandbox.tastyworks.com while the
+  it("passes a sandbox token whose issuer is the other sandbox name", () => {
+    // The observed case: iss names api.sandbox.tastyworks.com while the
     // reachable host is api.sandbox.tastytrade.com.
     const check = claimsFor(
       { iss: "https://api.sandbox.tastyworks.com", aud: CLIENT_ID },
       { TASTYTRADE_API_URL: "https://api.sandbox.tastytrade.com" },
+    );
+    expect(check.status).toBe("pass");
+    const rendered = check.details.join("\n");
+    expect(rendered).toContain(
+      "is tastytrade's sandbox issuer, which matches the sandbox endpoint",
+    );
+    expect(rendered).not.toContain("DIFFERENT domains");
+  });
+
+  it("passes a production token issued by api.tastytrade.com", () => {
+    // What every production refresh token carries today.
+    const check = claimsFor(
+      { iss: "https://api.tastytrade.com", aud: CLIENT_ID },
+      { [API_ENV_VAR]: "production" },
+    );
+    expect(check.status).toBe("pass");
+    const rendered = check.details.join("\n");
+    expect(rendered).toContain(
+      "`iss` host api.tastytrade.com is tastytrade's production issuer, which matches the production endpoint",
+    );
+    expect(rendered).not.toContain("DIFFERENT domains");
+    expect(rendered).not.toContain("is not the host being called");
+  });
+
+  it("passes a production issuer written with a trailing dot", () => {
+    const check = claimsFor(
+      { iss: "https://api.tastytrade.com.", aud: CLIENT_ID },
+      { [API_ENV_VAR]: "production" },
+    );
+    expect(check.status).toBe("pass");
+    expect(check.details.join("\n")).toContain(
+      "is tastytrade's production issuer, which matches the production endpoint",
+    );
+  });
+
+  it("fails a production token issued by api.tastytrade.com against the sandbox", () => {
+    const check = claimsFor(
+      { iss: "https://api.tastytrade.com", aud: CLIENT_ID },
+      { [API_ENV_VAR]: "sandbox" },
+    );
+    expect(check.status).toBe("fail");
+    expect(check.details.join("\n")).toContain(
+      "Sandbox credentials never work against production",
+    );
+  });
+
+  it("still warns when the issuer is a host it does not know", () => {
+    const check = claimsFor(
+      { iss: "https://auth.example.com", aud: CLIENT_ID },
+      { [API_ENV_VAR]: "production" },
     );
     expect(check.status).toBe("warn");
     const rendered = check.details.join("\n");
@@ -2064,13 +2114,13 @@ describe("runDoctor", () => {
     const report = await runDoctor(
       makeDeps({
         env: healthyEnv({
-          // Reachable sandbox host, token issued by the other sandbox name: a
-          // warning, not a fault. Plus a scope with no `trade` and an unusable
-          // notional cap.
+          // Reachable sandbox host, token issued by a host this server does
+          // not recognise: a warning, not a fault. Plus a scope with no
+          // `trade` and an unusable notional cap.
           TASTYTRADE_API_URL: "https://api.sandbox.tastytrade.com",
           TASTYTRADE_REFRESH_TOKEN: makeJwt(
             { typ: "rt+jwt" },
-            { iss: "https://api.sandbox.tastyworks.com", aud: CLIENT_ID },
+            { iss: "https://auth.example.com", aud: CLIENT_ID },
           ),
           MAX_ORDER_NOTIONAL_USD: "lots",
         }),
