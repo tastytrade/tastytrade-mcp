@@ -5123,14 +5123,16 @@ export class TastytradeMCPServer {
 
       case "tastytrade_place_order": {
         // Confirmation-token-bound dry-run-first flow.
-        //   1. consumeToken — throws confirmation_expired / dry_run_required
+        //   1. assertUsableLegQuantities — throws validation for an opening
+        //      leg with no quantity, before the token is spent.
+        //   2. consumeToken — throws confirmation_expired / dry_run_required
         //      / validation if the token is missing, expired, or bound to
         //      different args.
-        //   2. runSanityChecks — uses the dry-run result captured at issue
+        //   3. runSanityChecks — uses the dry-run result captured at issue
         //      time + live account state. Throws sanity_check_failed on
         //      hard blocks; returns soft warnings otherwise.
-        //   3. POST the live order.
-        //   4. Return PlacedOrderResponse + sanity_warnings.
+        //   4. POST the live order.
+        //   5. Return PlacedOrderResponse + sanity_warnings.
         const actionError = validateLegActions(args.legs);
         if (actionError) {
           return errorResult({

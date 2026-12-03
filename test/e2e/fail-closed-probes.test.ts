@@ -540,6 +540,8 @@ describe("the hint on a refused order names the cause", () => {
       expect(err.hint).toContain("TASTYTRADE_MAX_RESPONSE_BYTES");
       expect(err.hint).toContain("TASTYTRADE_API_URL");
       expect(err.hint).not.toContain("transient");
+      expect(err.hint).toContain("for a fresh token");
+      expect(err.hint).not.toContain("safe");
       expect(err.hint?.endsWith(CLOSING_SENTENCE)).toBe(true);
     },
   );
@@ -600,6 +602,39 @@ describe("the hint on a refused order names the cause", () => {
     expect(err.hint).toContain("TASTYTRADE_REFRESH_TOKEN");
     expect(err.hint).toContain("dry_run");
     expect(err.hint?.endsWith(CLOSING_SENTENCE)).toBe(true);
+    expect(orderPosts(h)).toHaveLength(0);
+  });
+
+  it("does not say repeating the call is safe when a network failure of the grant ends the probe read", async () => {
+    // The token is spent by the time the read fails, so a repeat of the same
+    // call is refused. The grant error's own hint says the opposite.
+    let grantWorks = true;
+    h = await createHarness({
+      routes: routes(healthy(ALL_LIMITS), healthy(CLEAN_STATUS)),
+      tokenProvider: () => {
+        if (grantWorks) return "test-access-token";
+        throw toolError({
+          code: "network",
+          message:
+            "The connection to the tastytrade token endpoint failed before any reply arrived (ECONNRESET).",
+          retryable: true,
+          hint: "A token grant only exchanges a credential, so repeating this call is safe.",
+        });
+      },
+    });
+    const token = await tokenFor(h, "tastytrade_dry_run_order", OPENING);
+    grantWorks = false;
+    const res = await call(h, "tastytrade_place_order", {
+      ...OPENING,
+      confirmation_token: token,
+    });
+    const err = res.body as unknown as ToolError;
+
+    expect(err.code).toBe("sanity_check_failed");
+    expect(err.retryable).toBe(false);
+    expect(err.hint).toContain("for a fresh token");
+    expect(err.hint).not.toContain("safe");
+    expect(err.hint).not.toContain("repeating");
     expect(orderPosts(h)).toHaveLength(0);
   });
 });
