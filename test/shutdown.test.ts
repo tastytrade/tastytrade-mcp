@@ -162,6 +162,37 @@ describe("OwedResponses", () => {
     expect(owed.pending).toBe(0);
   });
 
+  it("keeps both calls counted when a client reuses a request id", async () => {
+    const flight = new InFlight();
+    const owed = new OwedResponses();
+    owed.hold(5, flight.admit() as () => void, new AbortController().signal);
+    owed.hold(5, flight.admit() as () => void, new AbortController().signal);
+    expect(owed.pending).toBe(2);
+
+    const drain = flight.drain(60_000);
+    owed.sent(response(5));
+    expect(flight.running).toBe(1);
+    owed.sent(response(5));
+    await expect(drain).resolves.toEqual({ drained: true });
+    expect(owed.pending).toBe(0);
+  });
+
+  it("with a reused id, an abort releases its own call and leaves the other held", () => {
+    const owed = new OwedResponses();
+    const released: string[] = [];
+    const first = new AbortController();
+    const second = new AbortController();
+    owed.hold(5, () => released.push("first"), first.signal);
+    owed.hold(5, () => released.push("second"), second.signal);
+
+    second.abort();
+    expect(released).toEqual(["second"]);
+    expect(owed.pending).toBe(1);
+    owed.sent(response(5));
+    expect(released).toEqual(["second", "first"]);
+    expect(owed.pending).toBe(0);
+  });
+
   it("releases when the request is aborted, since no response will follow", () => {
     const owed = new OwedResponses();
     const release = jest.fn();

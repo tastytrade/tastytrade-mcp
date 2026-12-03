@@ -143,9 +143,13 @@ export class InFlight {
  *
  * A response that will never be sent (the caller cancelled, or the connection
  * closed) is signalled by the request's abort signal, which releases at once.
+ *
+ * A client may reuse a request id while the first request is still running. Each
+ * id therefore holds a queue of releases, and each response with that id
+ * releases one, so neither call is left counted.
  */
 export class OwedResponses {
-  private readonly owed = new Map<string | number, () => void>();
+  private readonly owed = new Map<string | number, Array<() => void>>();
 
   /**
    * Keep `release` until the response to request `id` has been sent. With no id,
@@ -161,31 +165,46 @@ export class OwedResponses {
       release();
       return;
     }
-    this.owed.set(id, release);
+    const queue = this.owed.get(id) ?? [];
+    queue.push(release);
+    this.owed.set(id, queue);
     signal?.addEventListener(
       "abort",
       () => {
-        if (this.owed.get(id) === release) this.owed.delete(id);
+        this.take(id, release);
         release();
       },
       { once: true },
     );
   }
 
-  /** A message has been written. If it answers a held request, release that one. */
+  /** A message has been written. If it answers a held request, release one. */
   sent(message: object): void {
     if (!("id" in message) || "method" in message) return;
     const id = (message as { id: unknown }).id;
     if (typeof id !== "string" && typeof id !== "number") return;
-    const release = this.owed.get(id);
-    if (release === undefined) return;
-    this.owed.delete(id);
-    release();
+    this.take(id)?.();
   }
 
   /** Responses still owed. */
   get pending(): number {
-    return this.owed.size;
+    let count = 0;
+    for (const queue of this.owed.values()) count += queue.length;
+    return count;
+  }
+
+  /** Remove `release` (or else the oldest) from the queue for `id`, and return it. */
+  private take(
+    id: string | number,
+    release?: () => void,
+  ): (() => void) | undefined {
+    const queue = this.owed.get(id);
+    if (queue === undefined) return undefined;
+    const at = release === undefined ? 0 : queue.indexOf(release);
+    if (at < 0) return undefined;
+    const [taken] = queue.splice(at, 1);
+    if (queue.length === 0) this.owed.delete(id);
+    return taken;
   }
 }
 
