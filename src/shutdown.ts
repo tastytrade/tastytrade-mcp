@@ -266,17 +266,16 @@ function describeCalls(calls: readonly RunningCall[]): string {
 }
 
 /**
- * The log lines for a drain that ended with calls still open: which tools, and
- * a warning for each write or destructive one, because a request that was on the
- * wire when the process exits may or may not have reached the broker.
+ * The log lines for an exit with calls still open: `headline` with the tools
+ * appended, and a warning for each write or destructive one, because a request
+ * that was on the wire when the process exits may or may not have reached the
+ * broker.
  */
 function stillRunningLines(
-  stillRunning: number,
+  headline: string,
   calls: readonly RunningCall[],
 ): string[] {
-  const lines = [
-    `[tastytrade-mcp] shutdown: ${stillRunning} tool call(s) still running at the bound; exiting anyway (${describeCalls(calls)})`,
-  ];
+  const lines = [`${headline} (${describeCalls(calls)})`];
   const mutating = [
     ...new Set(calls.filter((c) => c.mayChangeAccount).map((c) => c.tool)),
   ];
@@ -296,7 +295,8 @@ function stillRunningLines(
  * running call's response has been written), `close` (a failure there is
  * swallowed: the process is leaving either way), log the outcome, then exit 0 if
  * every call finished and 1 if any was still running at the bound. A second signal
- * while that is under way exits 1 at once: whoever sent it is out of patience.
+ * while that is under way exits 1 at once: whoever sent it is out of patience. It
+ * first logs the calls still running, with the same warning as at the bound.
  */
 export function installShutdownHandlers(
   target: ShutdownTarget,
@@ -306,6 +306,13 @@ export function installShutdownHandlers(
   const handle = (signal: ShutdownSignal): void => {
     if (draining) {
       deps.log(`[tastytrade-mcp] received ${signal} again; exiting now`);
+      const running = target.running;
+      if (running > 0) {
+        const headline = `[tastytrade-mcp] shutdown: ${running} tool call(s) still running; exiting anyway`;
+        for (const line of stillRunningLines(headline, target.runningCalls)) {
+          deps.log(line);
+        }
+      }
       deps.exit(1);
       return;
     }
@@ -333,7 +340,10 @@ export function installShutdownHandlers(
       }
       const lines = outcome.drained
         ? ["[tastytrade-mcp] shutdown: every in-flight call finished"]
-        : stillRunningLines(outcome.stillRunning, outcome.calls);
+        : stillRunningLines(
+            `[tastytrade-mcp] shutdown: ${outcome.stillRunning} tool call(s) still running at the bound; exiting anyway`,
+            outcome.calls,
+          );
       for (const line of lines) deps.log(line);
       deps.exit(outcome.drained ? 0 : 1);
     })();

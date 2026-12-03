@@ -372,8 +372,11 @@ describe("installShutdownHandlers", () => {
   });
 
   it("exits 1 straight away on a second signal, before the drain resolves", async () => {
-    const { target, calls } = fakeTarget();
-    const { deps, exit, send } = fakeDeps(calls);
+    const { target, calls } = fakeTarget(2, [
+      { tool: "tastytrade_place_order", mayChangeAccount: true },
+      { tool: "tastytrade_get_balances", mayChangeAccount: false },
+    ]);
+    const { deps, exit, logs, send } = fakeDeps(calls);
     installShutdownHandlers(target, deps);
     send("SIGINT");
     await flush();
@@ -382,6 +385,23 @@ describe("installShutdownHandlers", () => {
     expect(exit).toHaveBeenCalledWith(1);
     // Only one drain was ever started.
     expect(target.beginShutdown).toHaveBeenCalledTimes(1);
+    expect(logs.slice(1)).toEqual([
+      "[tastytrade-mcp] received SIGINT again; exiting now",
+      "[tastytrade-mcp] shutdown: 2 tool call(s) still running; exiting anyway (tastytrade_place_order, tastytrade_get_balances)",
+      "[tastytrade-mcp] WARNING: tastytrade_place_order may already have reached the broker, and its outcome is not known. Check the account's orders and positions before retrying it; a retry made without checking can place or change an order twice.",
+    ]);
+  });
+
+  it("names no tools on a second signal once every call has finished", () => {
+    const { target, calls } = fakeTarget(0);
+    const { deps, exit, logs, send } = fakeDeps(calls);
+    installShutdownHandlers(target, deps);
+    send("SIGTERM");
+    send("SIGTERM");
+    expect(exit).toHaveBeenCalledWith(1);
+    expect(logs.slice(1)).toEqual([
+      "[tastytrade-mcp] received SIGTERM again; exiting now",
+    ]);
   });
 
   it("still exits when close() rejects", async () => {

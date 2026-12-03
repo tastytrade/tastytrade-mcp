@@ -230,7 +230,7 @@ describe("a real process sent SIGTERM with an order on the wire", () => {
     expect(exit.at - releasedAt).toBeLessThan(2000);
   }, 15_000);
 
-  it("exits 1 at once on a second SIGTERM, with the order still held", async () => {
+  it("exits 1 at once on a second SIGTERM, with the order still held, and warns about it", async () => {
     const server = await withOrderOnTheWire();
 
     server.proc.kill("SIGTERM");
@@ -240,7 +240,11 @@ describe("a real process sent SIGTERM with an order on the wire", () => {
     const exit = await server.exited;
 
     expect(exit).toMatchObject({ code: 1, signal: null });
-    expect(server.stderr()).toContain("received SIGTERM again; exiting now");
+    expect(server.stderr()).toContain(
+      "[tastytrade-mcp] received SIGTERM again; exiting now\n" +
+        "[tastytrade-mcp] shutdown: 1 tool call(s) still running; exiting anyway (tastytrade_place_order)\n" +
+        "[tastytrade-mcp] WARNING: tastytrade_place_order may already have reached the broker, and its outcome is not known.",
+    );
     expect(server.response(3)).toBeUndefined();
     expect(exit.at - secondAt).toBeLessThan(2000);
   }, 15_000);

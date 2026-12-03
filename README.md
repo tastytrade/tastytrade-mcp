@@ -357,16 +357,17 @@ The reason this project exists. In order of how much they protect you:
 On SIGTERM or SIGINT the server starts no new tool call (it answers
 `request_cancelled` and sends nothing), refuses a submit that has not yet gone
 out, lets the calls already running finish for up to 8 seconds, then exits. A
-second signal exits at once. A confirmation token does not survive a restart, so
-run the matching `dry_run_*` tool again after one.
+second signal exits at once, with code 1. A confirmation token does not survive a
+restart, so run the matching `dry_run_*` tool again after one.
 
 The 8 seconds is a fixed bound, not the HTTP timeout: a request already on the
-wire to a slow broker can outlast it. If a call is still running when it ends, the
-server logs the tool names to stderr and exits with code 1. For a write or
-destructive tool the log adds a warning that the order may already have reached
-the broker, so check the account's orders and positions before retrying it. The
-bound fits inside Docker's default 10 second stop timeout, with time left to log
-and exit. A supervisor that sends SIGKILL sooner than 10 seconds after SIGTERM
+wire to a slow broker can outlast it. If a call is still running when the bound
+ends, or when a second signal arrives, the server logs the tool names to stderr
+and exits with code 1. For a write or destructive tool the log adds a warning that
+the order may already have reached the broker, so check the account's orders and
+positions before retrying it. The bound fits inside Docker's default 10 second
+stop timeout, with time left to log and exit. A supervisor that sends SIGKILL
+sooner than 10 seconds after SIGTERM
 (`docker stop -t`, `docker run --stop-timeout`, Kubernetes
 `terminationGracePeriodSeconds`) can kill the server before it has finished and
 logged.
