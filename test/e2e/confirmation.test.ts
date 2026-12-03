@@ -961,7 +961,10 @@ describe("expiry: the 60s TTL", () => {
 // ---------------------------------------------------------------------------
 
 describe("args binding: any change to the order invalidates the token", () => {
-  const tampers: Array<[string, Record<string, unknown>]> = [
+  /** [label, submit patch, dry-run patch (defaults to none)]. */
+  const tampers: Array<
+    [string, Record<string, unknown>, Record<string, unknown>?]
+  > = [
     [
       "quantity 1 -> 100 (dry-run small, submit large)",
       { legs: [leg({ quantity: 100 })] },
@@ -990,15 +993,29 @@ describe("args binding: any change to the order invalidates the token", () => {
     ["order_type Limit -> Market", { order_type: "Market" }],
     ["time_in_force Day -> GTC", { time_in_force: "GTC" }],
     ["stop_trigger added", { stop_trigger: "1.00" }],
+    [
+      "external_identifier intent-A -> intent-B",
+      { external_identifier: "intent-B" },
+      { external_identifier: "intent-A" },
+    ],
+    [
+      "external_identifier added at submit only",
+      { external_identifier: "intent-A" },
+    ],
+    [
+      "external_identifier removed at submit",
+      {},
+      { external_identifier: "intent-A" },
+    ],
   ];
 
-  for (const [label, patch] of tampers) {
+  for (const [label, patch, dryRunPatch = {}] of tampers) {
     it(`refuses a token when ${label}`, async () => {
       const h = await boot(orderRoutes());
       const token = await issuedToken(
         h,
         "tastytrade_dry_run_order",
-        orderArgs(),
+        orderArgs(dryRunPatch),
       );
       const err = await callError(h, "tastytrade_place_order", {
         ...orderArgs(patch),

@@ -486,6 +486,51 @@ function legQuantityRefusal(err: LegQuantityError): any {
 }
 
 /**
+ * The shape an `external_identifier` must have. tastytrade publishes no limit, and
+ * the value is echoed on every order read an agent makes, so it is held to a short,
+ * inert charset. UUIDs and ULIDs, with or without a prefix, fit.
+ */
+const EXTERNAL_IDENTIFIER_PATTERN = /^[A-Za-z0-9._:-]{1,64}$/;
+
+/** The advertised form of the same rule, shared by dry-run and place. */
+const EXTERNAL_IDENTIFIER_PROPERTY = {
+  type: "string",
+  minLength: 1,
+  maxLength: 64,
+  pattern: "^[A-Za-z0-9._:-]+$",
+  description:
+    "Optional caller identifier for this order, sent as external-identifier.",
+};
+
+/**
+ * Refuse an `external_identifier` that is present but unusable, or return null.
+ *
+ * Absent passes. Everything else outside the pattern is refused, null included,
+ * rather than dropped: a silently dropped identifier would leave an agent believing
+ * it can find an order again when it cannot.
+ */
+function validateExternalIdentifier(value: unknown): any | null {
+  if (value === undefined) return null;
+  if (typeof value === "string" && EXTERNAL_IDENTIFIER_PATTERN.test(value)) {
+    return null;
+  }
+  const got =
+    typeof value === "string"
+      ? `"${clipForMessage(value)}" (${value.length} characters)`
+      : value === null
+        ? "null"
+        : `${typeof value} (${clipForMessage(value)})`;
+  return errorResult({
+    code: "validation",
+    message:
+      "Invalid external_identifier. It must be a string of 1-64 characters " +
+      `from A-Z, a-z, 0-9, '.', '_', ':' and '-', got ${got}.`,
+    retryable: false,
+    hint: "Pass a unique value per intended order, such as a UUID, or omit external_identifier.",
+  });
+}
+
+/**
  * Refuse a complex order whose COMPONENTS are not orders — the same fault as
  * {@link legsShapeError}, one level up, at the fourth caller-controlled `.map`.
  *
@@ -2809,6 +2854,9 @@ export function buildOrderBody(args: any): OutboundOrderBody {
     "order-type": args.order_type,
     source: MCP_ORDER_SOURCE,
     "automated-source": false,
+    ...(args.external_identifier !== undefined && {
+      "external-identifier": args.external_identifier,
+    }),
     ...(args.price && { price: args.price, "price-effect": args.price_effect }),
     ...(args.stop_trigger && { "stop-trigger": args.stop_trigger }),
     legs: (args.legs ?? []).map((leg: any) => ({
@@ -4458,6 +4506,7 @@ export class TastytradeMCPServer {
               type: "string",
               description: "Stop price (required for Stop orders)",
             },
+            external_identifier: EXTERNAL_IDENTIFIER_PROPERTY,
             legs: {
               type: "array",
               items: {
@@ -4558,6 +4607,7 @@ export class TastytradeMCPServer {
               type: "string",
               description: "Stop price (required for Stop orders)",
             },
+            external_identifier: EXTERNAL_IDENTIFIER_PROPERTY,
             legs: {
               type: "array",
               items: {
@@ -5406,6 +5456,10 @@ export class TastytradeMCPServer {
         }
         const quantityError = validateLegQuantities(args.legs);
         if (quantityError) return legQuantityRefusal(quantityError);
+        const identifierError = validateExternalIdentifier(
+          args.external_identifier,
+        );
+        if (identifierError) return identifierError;
         const orderBody = buildOrderBody(args);
         assertUsableLegQuantities(orderBody);
         const tokenEntry = consumeToken(
@@ -5459,6 +5513,10 @@ export class TastytradeMCPServer {
         }
         const quantityError = validateLegQuantities(args.legs);
         if (quantityError) return legQuantityRefusal(quantityError);
+        const identifierError = validateExternalIdentifier(
+          args.external_identifier,
+        );
+        if (identifierError) return identifierError;
         const orderBody = buildOrderBody(args);
         const dryRunResult: any = await this.client.dryRunOrder(
           args.account_number,

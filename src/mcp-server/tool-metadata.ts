@@ -2499,6 +2499,11 @@ export const TOOL_METADATA: Record<string, ToolMeta> = {
                 description:
                   "GTD expiration date (YYYY-MM-DD), present for GTD orders.",
               },
+              "external-identifier": {
+                type: "string",
+                description:
+                  "The external_identifier sent with the order, echoed by tastytrade; absent when none was sent; not deduplicated.",
+              },
               cancellable: {
                 type: "boolean",
                 description: "Whether the order can currently be cancelled.",
@@ -2681,6 +2686,11 @@ export const TOOL_METADATA: Record<string, ToolMeta> = {
                 description:
                   "Current order status. Open string (not an enum) — non-terminal: Received, Routed, In Flight, Live, Cancel Requested, Replace Requested, Contingent, Remove Pending; terminal: Filled, Cancelled, Expired, Rejected, Removed, Partially Removed, Dead. The API can return a status outside that list.",
               },
+              "external-identifier": {
+                type: "string",
+                description:
+                  "The external_identifier sent with the order, echoed by tastytrade; absent when none was sent; not deduplicated.",
+              },
             },
             required: ["id", "status"],
           },
@@ -2753,6 +2763,11 @@ export const TOOL_METADATA: Record<string, ToolMeta> = {
                 format: "date-time",
                 description: "When the order was received (ISO 8601).",
               },
+              "external-identifier": {
+                type: "string",
+                description:
+                  "The external_identifier sent with the order, echoed by tastytrade; absent when none was sent; not deduplicated.",
+              },
               legs: {
                 type: "array",
                 description:
@@ -2773,7 +2788,7 @@ export const TOOL_METADATA: Record<string, ToolMeta> = {
   tastytrade_place_order: {
     title: "Place Order (Live, Money-Moving)",
     description:
-      "FINANCIALLY IMPACTFUL, money-moving. Submits a REAL single- or multi-leg order (equities, options, combos, futures, crypto) to the market via POST /accounts/{account_number}/orders. PRECONDITION / confirmation handshake: you MUST first call tastytrade_dry_run_order with the EXACT same args to obtain a `confirmation_token` (server-side safety token, single-use, ~60s TTL, sha256-bound to the canonicalized {account_number, order body}); a missing, expired, reused, or mismatched token is rejected (code 'confirmation_expired' / 'dry_run_required' / 'validation'). On submit the server re-runs sanity checks and HARD-BLOCKS with code 'sanity_check_failed' when: any per-leg quantity exceeds the account position limit published for THAT leg's instrument class (equity, equity option, future, future option — no cap is published for crypto, event contracts, fixed income or liquidity pools, so such legs are size-checked by nothing local, are not refused for that whether they open or close, and say so in sanity_warnings), the buying-power impact exceeds the configured max notional (MAX_ORDER_NOTIONAL_USD, default ~$50k), the account is frozen / opening-into-closing-only, or the account's position limits or trading status cannot be used (the read failed or timed out, the answer was not a record naming this account, a trading status lacked a true-or-false value for is-frozen, is-closing-only or is-in-margin-call, or a limits record carried no usable ceiling for the class of a leg that might open, one of the four classes above) and the order might open a position, in which case nothing is sent and the confirmation token is already spent: after a timeout or a transient error run tastytrade_dry_run_order again later, but a record that was not this account's, lacked a flag or lacked a ceiling will not clear by itself, and the error's hint says which it was; an order whose every leg is exactly Buy to Close or Sell to Close is not refused for that reason and goes ahead with a sanity_warnings entry; a leg that is not exactly Buy to Close or Sell to Close must carry a quantity, and one without is refused with code 'validation' before the confirmation token is spent (this tool cannot place a Notional Market order, the only kind sized without one), while a closing leg without one goes ahead, is compared against no ceiling, and leaves per_leg_order_size in checks_not_run; non-blocking conditions the SERVER found (e.g. margin-call state) are returned as a `sanity_warnings` string array appended to the result, while any notes the BROKER sent are returned separately in `upstream_notes`, which is relayed upstream text and not a server verdict. The notional check needs a figure to compare against and cannot invent one: when the dry-run reports no usable change-in-buying-power the cap is NOT applied at all and the submit proceeds, carrying a sanity_warnings entry that says exactly that — read that warning as 'this order was not measured', never as 'this order passed'. The per-leg position limit and the frozen / closing-only gate are unaffected: those are read live and tastytrade enforces them too. SUCCESS returns the unwrapped PlacedOrderResponse: order (id, status e.g. Routed, legs, fills), buying-power-effect, fee-calculation, closing-fee-calculation, warnings[], errors[], notes[], PLUS the appended `sanity_warnings`. Common isError conditions (structured ToolError { code, message, retryable }): insufficient buying power / market closed / invalid leg action for instrument type (code 'validation', 422), price-effect-vs-action mismatch ('cant buy for credit'), 'rate_limit_exceeded' — branch on `retryable`, not on the code: if THIS SERVER's limiter refused the call it was charged before the token was consumed, so nothing was dispatched, the confirmation token is untouched and still inside its TTL, and the envelope says retryable:true — wait retry_after_ms and repeat the identical call. If the BROKER answered 429 the token was already spent, the envelope says retryable:false, and the identical call can never succeed: wait retry_after_ms and re-run the matching dry_run_* tool for a fresh token, 'upstream_error' (5xx). NOTE: notional-dollar orders (the API's `Notional Market` order type) are not supported by this tool — it exposes no value/value_effect inputs and the order body never emits them, which is why that order type is absent from the `order_type` enum. Read `checks_not_run` as the authoritative list of what was NOT verified; an empty `sanity_warnings` means 'nothing found among the checks that ran', never 'everything was checked'.",
+      "FINANCIALLY IMPACTFUL, money-moving. Submits a REAL single- or multi-leg order (equities, options, combos, futures, crypto) to the market via POST /accounts/{account_number}/orders. PRECONDITION / confirmation handshake: you MUST first call tastytrade_dry_run_order with the EXACT same args to obtain a `confirmation_token` (server-side safety token, single-use, ~60s TTL, sha256-bound to the canonicalized {account_number, order body}); a missing, expired, reused, or mismatched token is rejected (code 'confirmation_expired' / 'dry_run_required' / 'validation'). The token stops a replay of that one token and is NOT an idempotency key: tastytrade does not deduplicate orders, so a fresh dry-run plus place submits a second order, and you should pass a unique `external_identifier` per intended order. On submit the server re-runs sanity checks and HARD-BLOCKS with code 'sanity_check_failed' when: any per-leg quantity exceeds the account position limit published for THAT leg's instrument class (equity, equity option, future, future option — no cap is published for crypto, event contracts, fixed income or liquidity pools, so such legs are size-checked by nothing local, are not refused for that whether they open or close, and say so in sanity_warnings), the buying-power impact exceeds the configured max notional (MAX_ORDER_NOTIONAL_USD, default ~$50k), the account is frozen / opening-into-closing-only, or the account's position limits or trading status cannot be used (the read failed or timed out, the answer was not a record naming this account, a trading status lacked a true-or-false value for is-frozen, is-closing-only or is-in-margin-call, or a limits record carried no usable ceiling for the class of a leg that might open, one of the four classes above) and the order might open a position, in which case nothing is sent and the confirmation token is already spent: after a timeout or a transient error run tastytrade_dry_run_order again later, but a record that was not this account's, lacked a flag or lacked a ceiling will not clear by itself, and the error's hint says which it was; an order whose every leg is exactly Buy to Close or Sell to Close is not refused for that reason and goes ahead with a sanity_warnings entry; a leg that is not exactly Buy to Close or Sell to Close must carry a quantity, and one without is refused with code 'validation' before the confirmation token is spent (this tool cannot place a Notional Market order, the only kind sized without one), while a closing leg without one goes ahead, is compared against no ceiling, and leaves per_leg_order_size in checks_not_run; non-blocking conditions the SERVER found (e.g. margin-call state) are returned as a `sanity_warnings` string array appended to the result, while any notes the BROKER sent are returned separately in `upstream_notes`, which is relayed upstream text and not a server verdict. The notional check needs a figure to compare against and cannot invent one: when the dry-run reports no usable change-in-buying-power the cap is NOT applied at all and the submit proceeds, carrying a sanity_warnings entry that says exactly that — read that warning as 'this order was not measured', never as 'this order passed'. The per-leg position limit and the frozen / closing-only gate are unaffected: those are read live and tastytrade enforces them too. SUCCESS returns the unwrapped PlacedOrderResponse: order (id, status e.g. Routed, legs, fills), buying-power-effect, fee-calculation, closing-fee-calculation, warnings[], errors[], notes[], PLUS the appended `sanity_warnings`. Common isError conditions (structured ToolError { code, message, retryable }): insufficient buying power / market closed / invalid leg action for instrument type (code 'validation', 422), price-effect-vs-action mismatch ('cant buy for credit'), 'rate_limit_exceeded' — branch on `retryable`, not on the code: if THIS SERVER's limiter refused the call it was charged before the token was consumed, so nothing was dispatched, the confirmation token is untouched and still inside its TTL, and the envelope says retryable:true — wait retry_after_ms and repeat the identical call. If the BROKER answered 429 the token was already spent, the envelope says retryable:false, and the identical call can never succeed: wait retry_after_ms and re-run the matching dry_run_* tool for a fresh token, 'upstream_error' (5xx). NOTE: notional-dollar orders (the API's `Notional Market` order type) are not supported by this tool — it exposes no value/value_effect inputs and the order body never emits them, which is why that order type is absent from the `order_type` enum. Read `checks_not_run` as the authoritative list of what was NOT verified; an empty `sanity_warnings` means 'nothing found among the checks that ran', never 'everything was checked'.",
     paramDescriptions: {
       account_number:
         "The tastytrade account number to place the order in. Required.",
@@ -2789,6 +2804,8 @@ export const TOOL_METADATA: Record<string, ToolMeta> = {
         "Direction of price: 'Credit' (you receive) or 'Debit' (you pay). Required by the API whenever price is set.",
       stop_trigger:
         "Stop trigger price as a string-decimal. Required for Stop and Stop Limit orders.",
+      external_identifier:
+        "Optional, and strongly recommended. Your own identifier for this order, sent to tastytrade as external-identifier and echoed back on order reads, so that an order whose submit outcome is unknown can be found again before anything is resubmitted. Use a new unique value per intended order, e.g. a UUID: 1-64 characters from A-Z, a-z, 0-9, '.', '_', ':' and '-'. tastytrade does not deduplicate on it. Must be the same value you sent to tastytrade_dry_run_order, which binds it into the confirmation_token; any other value, or none, is refused as a mismatch.",
       legs: "Array of 1-4 order legs. Each leg is one instrument action; combine legs for spreads/combos. Per leg — `symbol`: the instrument symbol (Equity 'AAPL'; equity option in OCC format e.g. 'AAPL  260417C00200000'; future '/ESM6'; future option './ESZ9 EW4U9 190927P2975'). `instrument_type`: Equity, Equity Option, Future, Future Option, or Cryptocurrency. `action`: use 'Buy'/'Sell' ONLY for outright Future, and 'Buy to Open' / 'Buy to Close' / 'Sell to Open' / 'Sell to Close' for Equity, Equity Option, Future Option and Cryptocurrency — mismatched combinations are rejected with code 'validation'. `quantity`: number of shares/contracts, must be positive; fractional shares are supported for equities and crypto.",
     },
     outputSchema: {
@@ -2858,6 +2875,11 @@ export const TOOL_METADATA: Record<string, ToolMeta> = {
                   type: "string",
                   format: "date-time",
                   description: "When the order was received (ISO 8601).",
+                },
+                "external-identifier": {
+                  type: "string",
+                  description:
+                    "The external_identifier sent with the order, echoed by tastytrade; absent when none was sent; not deduplicated.",
                 },
                 legs: {
                   type: "array",
@@ -3031,7 +3053,7 @@ export const TOOL_METADATA: Record<string, ToolMeta> = {
   tastytrade_dry_run_order: {
     title: "Dry-Run Order (Preview, No Execution)",
     description:
-      "Read-only pre-flight. Validates a prospective single- or multi-leg order via POST /accounts/{account_number}/orders/dry-run WITHOUT routing it; moves no money. Use it before tastytrade_place_order to preview buying-power-effect, estimated fees, and any blocking errors / non-blocking warnings, and to mint the `confirmation_token` required to actually submit. Returns the broker's dry-run payload under `upstream` (order, buying-power-effect, fee-calculation, warnings, notes) PLUS a `confirmation_token` field: a non-null single-use ~60s token is issued ONLY when the dry-run reports no errors AND describes an order (it carries an `order`, a `complex-order`, or a `buying-power-effect`), and it is bound to the exact {account_number, order body}. A null token has a SECOND cause with a different fix: a dry-run that reported no errors but described no order — no `order`, no `complex-order`, no `buying-power-effect` — also mints nothing, and there is no error text to act on. Retrying the identical dry-run will not help; check that the configured endpoint names the real API and that nothing between this server and the broker is rewriting the response body. If `upstream.errors[]` is non-empty the token is null and you must fix the order and re-run; treat any non-empty `upstream.errors[]` as 'do not proceed', and treat warnings[] as informational signals that the live order could still be rejected. Re-run this whenever any arg changes before submitting. Common isError (structured ToolError): invalid leg action for instrument type (code 'validation'), market-data/validation failures, 'rate_limit_exceeded' (the 50/sec global rate limit). Read `checks_not_run` as the authoritative list of what was NOT verified; an empty `sanity_warnings` means 'nothing found among the checks that ran', never 'everything was checked'. NOTE ON `upstream.errors[]`: the broker OMITS the key entirely when there is nothing wrong — a clean dry-run returns `upstream` with order, buying-power-effect, fee-calculation, notes and warnings, and no `errors` at all. Verified against a live response. So test it as absent-or-empty (`(upstream.errors ?? []).length`); `upstream.errors.length` throws on every successful dry-run.",
+      "Read-only pre-flight. Validates a prospective single- or multi-leg order via POST /accounts/{account_number}/orders/dry-run WITHOUT routing it; moves no money. Use it before tastytrade_place_order to preview buying-power-effect, estimated fees, and any blocking errors / non-blocking warnings, and to mint the `confirmation_token` required to actually submit. Returns the broker's dry-run payload under `upstream` (order, buying-power-effect, fee-calculation, warnings, notes) PLUS a `confirmation_token` field: a non-null single-use ~60s token is issued ONLY when the dry-run reports no errors AND describes an order (it carries an `order`, a `complex-order`, or a `buying-power-effect`), and it is bound to the exact {account_number, order body}. A null token has a SECOND cause with a different fix: a dry-run that reported no errors but described no order — no `order`, no `complex-order`, no `buying-power-effect` — also mints nothing, and there is no error text to act on. Retrying the identical dry-run will not help; check that the configured endpoint names the real API and that nothing between this server and the broker is rewriting the response body. If `upstream.errors[]` is non-empty the token is null and you must fix the order and re-run; treat any non-empty `upstream.errors[]` as 'do not proceed', and treat warnings[] as informational signals that the live order could still be rejected. Re-run this whenever any arg changes before submitting; `external_identifier`, when given, is part of the bound order body, so tastytrade_place_order must send the same value. Common isError (structured ToolError): invalid leg action for instrument type (code 'validation'), market-data/validation failures, 'rate_limit_exceeded' (the 50/sec global rate limit). Read `checks_not_run` as the authoritative list of what was NOT verified; an empty `sanity_warnings` means 'nothing found among the checks that ran', never 'everything was checked'. NOTE ON `upstream.errors[]`: the broker OMITS the key entirely when there is nothing wrong — a clean dry-run returns `upstream` with order, buying-power-effect, fee-calculation, notes and warnings, and no `errors` at all. Verified against a live response. So test it as absent-or-empty (`(upstream.errors ?? []).length`); `upstream.errors.length` throws on every successful dry-run.",
     paramDescriptions: {
       account_number:
         "The tastytrade account number to validate the order against. Required.",
@@ -3045,6 +3067,8 @@ export const TOOL_METADATA: Record<string, ToolMeta> = {
         "Direction of price: Credit or Debit. Required by the API whenever price is set.",
       stop_trigger:
         "Stop trigger price as a string-decimal. Required for Stop and Stop Limit orders.",
+      external_identifier:
+        "Optional. Your own identifier for the order you intend to place, e.g. a UUID: 1-64 characters from A-Z, a-z, 0-9, '.', '_', ':' and '-'. Sent to tastytrade as external-identifier. It is part of the order body the confirmation_token binds, so pass the identical value to tastytrade_place_order.",
       legs: "Array of 1-4 order legs (must be identical to what you will later place to keep the confirmation_token valid). Per leg — `symbol`: the instrument symbol (Equity 'AAPL'; equity option in OCC format e.g. 'AAPL  260417C00200000'; future '/ESM6'; future option './ESZ9 EW4U9 190927P2975'). `instrument_type`: Equity, Equity Option, Future, Future Option, or Cryptocurrency. `action`: 'Buy'/'Sell' ONLY for outright Future, otherwise 'Buy to Open' / 'Buy to Close' / 'Sell to Open' / 'Sell to Close'. `quantity`: number of shares/contracts, must be positive.",
     },
     outputSchema: {
@@ -3260,6 +3284,11 @@ export const TOOL_METADATA: Record<string, ToolMeta> = {
           type: "string",
           format: "date-time",
           description: "When the order was cancelled (ISO 8601).",
+        },
+        "external-identifier": {
+          type: "string",
+          description:
+            "The external_identifier sent with the order, echoed by tastytrade; absent when none was sent; not deduplicated.",
         },
         legs: {
           type: "array",
@@ -4013,7 +4042,8 @@ export const TOOL_METADATA: Record<string, ToolMeta> = {
               },
               "external-identifier": {
                 type: "string",
-                description: "Caller-supplied external identifier.",
+                description:
+                  "The external_identifier sent with the order, echoed by tastytrade; absent when none was sent; not deduplicated.",
               },
               "received-at": {
                 type: "string",

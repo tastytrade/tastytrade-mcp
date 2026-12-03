@@ -173,6 +173,16 @@ describe("buildOrderBody — snake_case → kebab-case", () => {
     expect(body.legs).toEqual([]);
   });
 
+  it("sends external_identifier as external-identifier, and no key without one", () => {
+    const base = { time_in_force: "Day", order_type: "Market", legs: [] };
+    expect(
+      buildOrderBody({ ...base, external_identifier: "intent-7f3c" })[
+        "external-identifier"
+      ],
+    ).toBe("intent-7f3c");
+    expect("external-identifier" in buildOrderBody(base)).toBe(false);
+  });
+
   it("stamps the MCP order source, which the caller cannot override", () => {
     // Server-side attribution: `source` is a documented optional field on the
     // order request body (open-api-spec/orders.md). It is set here rather than

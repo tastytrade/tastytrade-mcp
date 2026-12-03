@@ -1039,6 +1039,138 @@ describe("single order: dry_run_order -> place_order", () => {
   });
 });
 
+describe("single order: external_identifier", () => {
+  const DRY_RUN_URL = `/accounts/${ACCT}/orders/dry-run`;
+  const ORDERS_URL = `/accounts/${ACCT}/orders`;
+  const PLACED_ID = 1075999;
+  const WITH_ID = { ...ORDER_ARGS, external_identifier: "intent-A" };
+
+  /** The order as tastytrade returns it once it has been sent an identifier. */
+  const ECHOED_ORDER = {
+    ...DRY_RUN_ORDER_REPLY.order,
+    id: PLACED_ID,
+    status: "Routed",
+    "external-identifier": "intent-A",
+  };
+
+  function placeRoutes(): Route[] {
+    return [
+      ...sanityRoutes(),
+      {
+        matcher: DRY_RUN_URL,
+        method: "POST",
+        reply: { data: DRY_RUN_ORDER_REPLY },
+      },
+      {
+        matcher: ORDERS_URL,
+        method: "POST",
+        reply: { data: { order: ECHOED_ORDER, warnings: [] } },
+      },
+      {
+        matcher: `${ORDERS_URL}/${PLACED_ID}`,
+        method: "GET",
+        reply: { data: ECHOED_ORDER },
+      },
+    ];
+  }
+
+  async function tokenFor(harness: Harness, args: object): Promise<string> {
+    const dry = (await callOk(
+      harness,
+      "tastytrade_dry_run_order",
+      args as Record<string, unknown>,
+    )) as { confirmation_token: string };
+    expect(typeof dry.confirmation_token).toBe("string");
+    return dry.confirmation_token;
+  }
+
+  it("sends external-identifier on both the dry-run and the live body", async () => {
+    h = await createHarness({ routes: placeRoutes() });
+
+    const token = await tokenFor(h, WITH_ID);
+    await callOk(h, "tastytrade_place_order", {
+      ...WITH_ID,
+      confirmation_token: token,
+    });
+
+    const dry = requestFor(h, "POST", DRY_RUN_URL);
+    const live = requestFor(h, "POST", ORDERS_URL);
+    expect(dry.body).toEqual({
+      ...ORDER_BODY,
+      "external-identifier": "intent-A",
+    });
+    expect(live.body).toEqual(dry.body);
+    expectKebabOnly(live);
+  });
+
+  it("returns the echoed identifier on the placed order and on get_order", async () => {
+    h = await createHarness({ routes: placeRoutes() });
+
+    const token = await tokenFor(h, WITH_ID);
+    const placed = (await callOk(h, "tastytrade_place_order", {
+      ...WITH_ID,
+      confirmation_token: token,
+    })) as { upstream: { order: Record<string, unknown> } };
+    const read = (await callOk(h, "tastytrade_get_order", {
+      account_number: ACCT,
+      order_id: String(PLACED_ID),
+    })) as Record<string, unknown>;
+
+    expect(placed.upstream.order["external-identifier"]).toBe("intent-A");
+    expect(read["external-identifier"]).toBe("intent-A");
+  });
+
+  const BAD_IDENTIFIERS: Array<[string, unknown]> = [
+    ["empty", ""],
+    ["containing a space", "a b"],
+    ["65 characters long", "x".repeat(65)],
+    ["null", null],
+    ["a number", 42],
+    ["containing a newline", "a\nb"],
+  ];
+
+  it.each(BAD_IDENTIFIERS)(
+    "dry_run_order refuses an identifier that is %s before any request",
+    async (_label, value) => {
+      h = await createHarness({ routes: placeRoutes() });
+
+      const err = await callError(h, "tastytrade_dry_run_order", {
+        ...ORDER_ARGS,
+        external_identifier: value,
+      });
+
+      expect(err.code).toBe("validation");
+      expect(err.message).toMatch(/external_identifier/);
+      expect(trace(h)).toEqual([]);
+    },
+  );
+
+  it.each(BAD_IDENTIFIERS)(
+    "place_order refuses an identifier that is %s without spending the token",
+    async (_label, value) => {
+      h = await createHarness({ routes: placeRoutes() });
+
+      const token = await tokenFor(h, WITH_ID);
+      const err = await callError(h, "tastytrade_place_order", {
+        ...ORDER_ARGS,
+        external_identifier: value,
+        confirmation_token: token,
+      });
+      expect(err.code).toBe("validation");
+      expect(err.message).toMatch(/external_identifier/);
+      expect(trace(h)).toEqual([`POST ${DRY_RUN_URL}`]);
+
+      // The refusal ran before the token was consumed, so the same token
+      // still places the order the dry-run approved.
+      await callOk(h, "tastytrade_place_order", {
+        ...WITH_ID,
+        confirmation_token: token,
+      });
+      expect(trace(h)).toContain(`POST ${ORDERS_URL}`);
+    },
+  );
+});
+
 describe("single order: cancel", () => {
   it("cancel_order DELETEs /accounts/{n}/orders/{id} with no token required", async () => {
     const cancelled = {

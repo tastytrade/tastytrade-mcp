@@ -2690,6 +2690,7 @@ describe("the two unknown-outcome wordings are assigned from the real endpoint s
       const advice = `${err.message} ${err.hint ?? ""}`;
       expect(advice).not.toMatch(/live orders/i);
       expect(advice).not.toMatch(/confirmation token/i);
+      expect(advice).not.toMatch(/external_identifier/);
     },
   );
 
@@ -2702,6 +2703,8 @@ describe("the two unknown-outcome wordings are assigned from the real endpoint s
     const advice = `${err.message} ${err.hint ?? ""}`;
     expect(advice).toMatch(/live orders/i);
     expect(advice).toMatch(/positions/i);
+    // The identifier a caller may have sent is the way to find the order again.
+    expect(err.hint ?? "").toMatch(/external_identifier/);
     // The sentence that must never appear on a path that DOES route an order.
     expect(advice).not.toMatch(/routes no order/i);
   });

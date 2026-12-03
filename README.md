@@ -340,6 +340,11 @@ The reason this project exists. In order of how much they protect you:
    covered — so you cannot dry-run one share and submit a thousand, or pre-flight
    one order and submit a different one. It covers those five and none of the
    other destructive tools; [Tool surface](#tool-surface) names both groups.
+   The token is not an idempotency key: it stops one token being replayed, but
+   tastytrade does not deduplicate orders, so a fresh dry-run and place submits a
+   second order. Pass a unique `external_identifier` with each intended single
+   order, so an order whose outcome is unknown can be found again before anything
+   is resubmitted.
 2. **Pre-submit sanity checks.** Per-leg quantities against the account's own
    published order-size ceilings, a notional cap on buying-power impact, and a
    refusal to send orders into frozen or closing-only accounts. Every result
