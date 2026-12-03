@@ -205,6 +205,27 @@ describe("OwedResponses", () => {
     expect(owed.pending).toBe(0);
   });
 
+  it("with a reused id, a late abort of an answered call leaves the other held, and an answered id is forgotten", () => {
+    const flight = new InFlight();
+    const owed = new OwedResponses();
+    const first = new AbortController();
+    owed.hold(5, flight.admit() as () => void, first.signal);
+    owed.hold(5, flight.admit() as () => void, new AbortController().signal);
+
+    owed.sent(response(5));
+    first.abort(); // after its response was already sent
+    expect(owed.pending).toBe(1);
+    expect(flight.running).toBe(1);
+
+    owed.sent(response(5));
+    expect(flight.running).toBe(0);
+    // No entry may outlive its last response: one per request id would grow
+    // for the life of the process.
+    expect((owed as unknown as { owed: Map<unknown, unknown> }).owed.size).toBe(
+      0,
+    );
+  });
+
   it("releases when the request is aborted, since no response will follow", () => {
     const owed = new OwedResponses();
     const release = jest.fn();

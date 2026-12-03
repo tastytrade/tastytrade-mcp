@@ -11,7 +11,7 @@
 import { describe, it, expect, beforeAll, afterEach } from "@jest/globals";
 import { spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
-import { existsSync, statSync } from "node:fs";
+import { existsSync, readdirSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { SHUTDOWN_DRAIN_MS } from "../../src/shutdown.js";
@@ -38,23 +38,33 @@ const ORDER = {
   ],
 };
 
+/** The most recently modified file under `dir`. */
+function newestFile(dir: string): { file: string; mtimeMs: number } {
+  let newest = { file: dir, mtimeMs: 0 };
+  for (const entry of readdirSync(dir, {
+    recursive: true,
+    withFileTypes: true,
+  })) {
+    if (!entry.isFile()) continue;
+    const file = path.join(entry.parentPath, entry.name);
+    const { mtimeMs } = statSync(file);
+    if (mtimeMs > newest.mtimeMs) newest = { file, mtimeMs };
+  }
+  return newest;
+}
+
 beforeAll(() => {
   // A missing or stale build would test something other than this tree.
-  for (const [source, built] of [
-    ["src/mcp-server/index.ts", "dist/mcp-server/index.js"],
-    ["src/shutdown.ts", "dist/shutdown.js"],
-  ]) {
-    const builtPath = path.join(ROOT, built);
-    if (!existsSync(builtPath)) {
-      throw new Error(`${built} is missing: run \`npm run build\` first.`);
-    }
-    if (
-      statSync(builtPath).mtimeMs < statSync(path.join(ROOT, source)).mtimeMs
-    ) {
-      throw new Error(
-        `${built} is older than ${source}: run \`npm run build\` first.`,
-      );
-    }
+  if (!existsSync(path.join(ROOT, "dist/mcp-server/index.js"))) {
+    throw new Error(
+      "dist/mcp-server/index.js is missing: run `npm run build` first.",
+    );
+  }
+  const source = newestFile(path.join(ROOT, "src"));
+  if (newestFile(path.join(ROOT, "dist")).mtimeMs < source.mtimeMs) {
+    throw new Error(
+      `dist/ is older than ${path.relative(ROOT, source.file)}: run \`npm run build\` first.`,
+    );
   }
 });
 
