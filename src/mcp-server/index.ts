@@ -531,6 +531,49 @@ function validateExternalIdentifier(value: unknown): any | null {
 }
 
 /**
+ * The order tools whose request bodies carry no `external-identifier`. Only
+ * dry_run_order and place_order send one.
+ */
+const TOOLS_WITHOUT_EXTERNAL_IDENTIFIER: ReadonlySet<string> = new Set([
+  "tastytrade_dry_run_complex_order",
+  "tastytrade_place_complex_order",
+  "tastytrade_dry_run_edit_order",
+  "tastytrade_edit_order",
+  "tastytrade_dry_run_edit_complex_order",
+  "tastytrade_edit_complex_order",
+  "tastytrade_dry_run_replace_order",
+  "tastytrade_replace_order",
+]);
+
+/**
+ * Refuse an `external_identifier` sent to an order tool that would drop it, or
+ * return null. A dropped identifier would leave an agent looking for an order
+ * that cannot carry it. Complex-order components are checked too.
+ */
+function unsentExternalIdentifierRefusal(name: string, args: any): any | null {
+  if (!TOOLS_WITHOUT_EXTERNAL_IDENTIFIER.has(name)) return null;
+  const carries = (o: any): boolean =>
+    o !== null && typeof o === "object" && o.external_identifier !== undefined;
+  let where: string | null = null;
+  if (carries(args)) where = "external_identifier";
+  else if (carries(args?.trigger_order))
+    where = "trigger_order.external_identifier";
+  else if (Array.isArray(args?.orders)) {
+    const i = args.orders.findIndex(carries);
+    if (i >= 0) where = `orders[${i}].external_identifier`;
+  }
+  if (where === null) return null;
+  return errorResult({
+    code: "validation",
+    message:
+      `${name} does not send ${where}, so it is refused rather than dropped. ` +
+      "Only tastytrade_dry_run_order and tastytrade_place_order send an external_identifier.",
+    retryable: false,
+    hint: "Remove external_identifier and call again.",
+  });
+}
+
+/**
  * Refuse a complex order whose COMPONENTS are not orders — the same fault as
  * {@link legsShapeError}, one level up, at the fourth caller-controlled `.map`.
  *
@@ -5193,6 +5236,10 @@ export class TastytradeMCPServer {
     args: any,
     signal?: AbortSignal,
   ): Promise<any> {
+    // Before any arm runs, so the refusal precedes every order request and
+    // every token consumption on the routes it covers.
+    const unsentIdentifier = unsentExternalIdentifierRefusal(name, args);
+    if (unsentIdentifier) return unsentIdentifier;
     switch (name) {
       // Account Information
       case "tastytrade_get_accounts":

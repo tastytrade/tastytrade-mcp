@@ -1120,6 +1120,71 @@ describe("single order: external_identifier", () => {
     expect(read["external-identifier"]).toBe("intent-A");
   });
 
+  it("accepts a 64-character identifier and sends it unchanged on both bodies", async () => {
+    h = await createHarness({ routes: placeRoutes() });
+    const longest = "0123456789abcdef".repeat(4);
+    expect(longest).toHaveLength(64);
+    const args = { ...ORDER_ARGS, external_identifier: longest };
+
+    const token = await tokenFor(h, args);
+    await callOk(h, "tastytrade_place_order", {
+      ...args,
+      confirmation_token: token,
+    });
+
+    for (const url of [DRY_RUN_URL, ORDERS_URL]) {
+      const body = requestFor(h, "POST", url).body as Record<string, unknown>;
+      expect(body["external-identifier"]).toBe(longest);
+    }
+  });
+
+  it("accepts each allowed punctuation mark", async () => {
+    h = await createHarness({ routes: placeRoutes() });
+
+    await callOk(h, "tastytrade_dry_run_order", {
+      ...ORDER_ARGS,
+      external_identifier: "A.b_C:d-9",
+    });
+
+    const body = requestFor(h, "POST", DRY_RUN_URL).body as Record<
+      string,
+      unknown
+    >;
+    expect(body["external-identifier"]).toBe("A.b_C:d-9");
+  });
+
+  /** Every printable ASCII character outside A-Z, a-z, 0-9, '.', '_', ':', '-'. */
+  const OUTSIDE_THE_SET = Array.from({ length: 0x7f - 0x20 }, (_, i) =>
+    String.fromCharCode(0x20 + i),
+  ).filter(
+    (c) =>
+      !"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._:-".includes(
+        c,
+      ),
+  );
+
+  it("refuses every other printable ASCII character before any request", async () => {
+    // A floor, so an empty list cannot pass this vacuously.
+    expect(OUTSIDE_THE_SET.length).toBe(29);
+    h = await createHarness({ routes: placeRoutes() });
+
+    const notRefused: string[] = [];
+    for (const c of OUTSIDE_THE_SET) {
+      const err = await callError(h, "tastytrade_dry_run_order", {
+        ...ORDER_ARGS,
+        external_identifier: `a${c}b`,
+      }).catch(() => null);
+      if (
+        err?.code !== "validation" ||
+        !/external_identifier/.test(err.message)
+      )
+        notRefused.push(c);
+    }
+
+    expect(notRefused).toEqual([]);
+    expect(trace(h)).toEqual([]);
+  });
+
   const BAD_IDENTIFIERS: Array<[string, unknown]> = [
     ["empty", ""],
     ["containing a space", "a b"],
@@ -1127,6 +1192,9 @@ describe("single order: external_identifier", () => {
     ["null", null],
     ["a number", 42],
     ["containing a newline", "a\nb"],
+    ["containing <", "a<b"],
+    ['containing "', 'a"b'],
+    ["containing {", "a{b"],
   ];
 
   it.each(BAD_IDENTIFIERS)(

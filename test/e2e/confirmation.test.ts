@@ -1160,6 +1160,178 @@ describe("args binding: any change to the order invalidates the token", () => {
   });
 });
 
+describe("external_identifier is refused where it would be dropped", () => {
+  /**
+   * Only dry_run_order and place_order put an identifier in the body. The other
+   * gated actions would drop one, and an agent recovering from an unknown
+   * outcome would then look for an order that cannot carry it.
+   */
+  const WITHOUT_IDENTIFIER: ReadonlyArray<{
+    action: string;
+    dryRun: string;
+    submit: string;
+    routes: () => Route[];
+    args: Record<string, unknown>;
+  }> = [
+    {
+      action: "replace_order",
+      dryRun: "tastytrade_dry_run_replace_order",
+      submit: "tastytrade_replace_order",
+      routes: replaceRoutes,
+      args: {
+        account_number: ACCT,
+        order_id: ORDER_ID,
+        order_type: "Limit",
+        time_in_force: "Day",
+        price: "1.03",
+        price_effect: "Debit",
+      },
+    },
+    {
+      action: "edit_order",
+      dryRun: "tastytrade_dry_run_edit_order",
+      submit: "tastytrade_edit_order",
+      routes: replaceRoutes,
+      args: {
+        account_number: ACCT,
+        order_id: ORDER_ID,
+        order_type: "Limit",
+        time_in_force: "Day",
+        price: "1.04",
+        price_effect: "Debit",
+      },
+    },
+    {
+      action: "place_complex_order",
+      dryRun: "tastytrade_dry_run_complex_order",
+      submit: "tastytrade_place_complex_order",
+      routes: complexRoutes,
+      args: complexArgs(),
+    },
+    {
+      action: "edit_complex_order",
+      dryRun: "tastytrade_dry_run_edit_complex_order",
+      submit: "tastytrade_edit_complex_order",
+      routes: complexRoutes,
+      args: {
+        account_number: ACCT,
+        complex_order_id: COMPLEX_ORDER_ID,
+        ratio_price_comparator: "gte",
+        ratio_price_threshold: 1.5,
+      },
+    },
+  ];
+
+  it("covers every gated action except place_order", () => {
+    expect(WITHOUT_IDENTIFIER.map((flow) => flow.action).sort()).toEqual(
+      Object.keys(GATED_ROUTES)
+        .filter((action) => action !== "place_order")
+        .sort(),
+    );
+  });
+
+  const DRY_RUN_CASES = WITHOUT_IDENTIFIER.flatMap((flow) =>
+    (["intent-A", null] as unknown[]).map((value) => ({ ...flow, value })),
+  );
+
+  it.each(DRY_RUN_CASES)(
+    "$dryRun refuses external_identifier $value before any request",
+    async ({ dryRun, routes, args, value }) => {
+      const h = await boot(routes());
+
+      const err = await callError(h, dryRun, {
+        ...args,
+        external_identifier: value,
+      });
+
+      expect(err.code).toBe("validation");
+      expect(err.message).toContain(
+        `${dryRun} does not send external_identifier`,
+      );
+      expect(h.requests).toEqual([]);
+    },
+  );
+
+  it.each(WITHOUT_IDENTIFIER)(
+    "$submit refuses external_identifier without spending the token",
+    async ({ dryRun, submit, routes, args }) => {
+      const h = await boot(routes());
+      const token = await issuedToken(h, dryRun, args);
+      const sentBefore = h.requests.length;
+
+      const err = await callError(h, submit, {
+        ...args,
+        external_identifier: "intent-A",
+        confirmation_token: token,
+      });
+      expect(err.code).toBe("validation");
+      expect(err.message).toContain(
+        `${submit} does not send external_identifier`,
+      );
+      expect(h.requests).toHaveLength(sentBefore);
+
+      // The token is still unspent, so the same call without the identifier
+      // goes through on it.
+      await callOk(h, submit, { ...args, confirmation_token: token });
+      expect(liveWrites(h)).toHaveLength(1);
+    },
+  );
+
+  const COMPONENT_CASES: Array<
+    [string, (a: Record<string, any>) => Record<string, unknown>]
+  > = [
+    [
+      "trigger_order.external_identifier",
+      (a) => ({
+        ...a,
+        trigger_order: { ...a.trigger_order, external_identifier: "intent-A" },
+      }),
+    ],
+    [
+      "orders[1].external_identifier",
+      (a) => ({
+        ...a,
+        orders: [
+          a.orders[0],
+          { ...a.orders[1], external_identifier: "intent-A" },
+        ],
+      }),
+    ],
+  ];
+
+  it.each(COMPONENT_CASES)(
+    "the complex-order routes refuse %s without a request or a spent token",
+    async (where, withIdentifier) => {
+      const h = await boot(complexRoutes());
+      const dryErr = await callError(
+        h,
+        "tastytrade_dry_run_complex_order",
+        withIdentifier(complexArgs()),
+      );
+      expect(dryErr.code).toBe("validation");
+      expect(dryErr.message).toContain(`does not send ${where}`);
+      expect(h.requests).toEqual([]);
+
+      const token = await issuedToken(
+        h,
+        "tastytrade_dry_run_complex_order",
+        complexArgs(),
+      );
+      const placeErr = await callError(h, "tastytrade_place_complex_order", {
+        ...withIdentifier(complexArgs()),
+        confirmation_token: token,
+      });
+      expect(placeErr.code).toBe("validation");
+      expect(placeErr.message).toContain(`does not send ${where}`);
+      await callOk(h, "tastytrade_place_complex_order", {
+        ...complexArgs(),
+        confirmation_token: token,
+      });
+      expect(liveWrites(h)).toHaveLength(1);
+    },
+  );
+});
+
 // ---------------------------------------------------------------------------
 // 5. Canonicalization — the flip side: logically identical args must pass
 // ---------------------------------------------------------------------------
