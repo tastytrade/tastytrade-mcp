@@ -7,8 +7,6 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import {
   CallToolRequestSchema,
-  ErrorCode,
-  McpError,
   ListToolsRequestSchema,
   ListResourcesRequestSchema,
   ListResourceTemplatesRequestSchema,
@@ -212,6 +210,98 @@ export function argumentsTooDeep(root: unknown): boolean {
     }
   }
   return false;
+}
+
+const FORBIDDEN_ARGUMENT_KEYS = new Set([
+  "__proto__",
+  "constructor",
+  "prototype",
+]);
+
+/** A key printed bare in a reported path. Any other key is quoted. */
+const PLAIN_PATH_KEY = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+/** Longest caller key echoed in a reported path before it is cut. */
+const MAX_ECHOED_PATH_KEY_CHARS = 32;
+
+/**
+ * A key as a quoted path segment: JSON-quoted, with every character outside
+ * printable ASCII escaped, and cut to `MAX_ECHOED_PATH_KEY_CHARS` with a `…`
+ * after the closing quote. Inside the quotes `…` is escaped, so a bare one can
+ * only mark a cut.
+ */
+function quotePathKey(key: string): string {
+  const cut = key.length > MAX_ECHOED_PATH_KEY_CHARS;
+  const quoted = JSON.stringify(
+    cut ? key.slice(0, MAX_ECHOED_PATH_KEY_CHARS) : key,
+  ).replace(
+    /[^\x20-\x7e]/g,
+    (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`,
+  );
+  return cut ? `${quoted}…` : quoted;
+}
+
+/**
+ * Renders a path as `a.b[0]["c.d"]`, at most `MAX_ECHOED_ARGUMENT_CHARS` long.
+ * When it is longer, leading segments are replaced by `…` so the last one,
+ * the forbidden key, always shows.
+ */
+function renderArgumentPath(path: Array<string | number>): string {
+  const segments = path.map((seg, i) =>
+    typeof seg === "number"
+      ? `[${seg}]`
+      : !PLAIN_PATH_KEY.test(seg) || seg.length > MAX_ECHOED_PATH_KEY_CHARS
+        ? `[${quotePathKey(seg)}]`
+        : i === 0
+          ? seg
+          : `.${seg}`,
+  );
+  const whole = segments.join("");
+  if (whole.length <= MAX_ECHOED_ARGUMENT_CHARS) return whole;
+  let tail = segments.pop()!;
+  while (
+    segments.length > 0 &&
+    segments[segments.length - 1].length + tail.length <
+      MAX_ECHOED_ARGUMENT_CHARS
+  ) {
+    tail = segments.pop()! + tail;
+  }
+  return `…${tail}`;
+}
+
+/**
+ * Returns the path of the first `__proto__`, `constructor` or `prototype` key
+ * found at any depth in the arguments, rendered by `renderArgumentPath`, or
+ * `undefined` if there is none.
+ *
+ * Run it after `argumentsTooDeep`, which bounds the depth and rules out cycles.
+ * Nested objects are copied by assignment (the confirmation canonicalizer) and
+ * merged (the HTTP client), and both silently change these keys.
+ */
+export function forbiddenArgumentKey(root: unknown): string | undefined {
+  const pending: Array<{ value: unknown; path: Array<string | number> }> = [
+    { value: root, path: [] },
+  ];
+  while (pending.length > 0) {
+    const { value, path } = pending.pop()!;
+    if (value === null || typeof value !== "object") continue;
+    if (Array.isArray(value)) {
+      value.forEach((child, i) =>
+        pending.push({ value: child, path: [...path, i] }),
+      );
+      continue;
+    }
+    for (const key of Object.keys(value)) {
+      if (FORBIDDEN_ARGUMENT_KEYS.has(key)) {
+        return renderArgumentPath([...path, key]);
+      }
+      pending.push({
+        value: (value as Record<string, unknown>)[key],
+        path: [...path, key],
+      });
+    }
+  }
+  return undefined;
 }
 
 /**
@@ -3610,17 +3700,24 @@ export class TastytradeMCPServer {
     // closes. It is the only way this server can learn that nobody is waiting
     // for the answer any more, and on a submit path that is the difference
     // between one order and two. See `assertCallerStillWaiting`.
-    // Preserve the pre-Zod-4 rejection before dispatch or any upstream request.
-    this.server.setRequestHandler(CallToolRequestSchema, (request, extra) => {
-      const args = request.params.arguments || {};
-      if (Object.hasOwn(args, "constructor")) {
-        throw new McpError(
-          ErrorCode.InvalidParams,
-          "Top-level constructor argument is forbidden.",
-        );
-      }
-      return this.dispatchToolCall(request.params.name, args, extra?.signal);
-    });
+    //
+    // The schema is the SDK's own with `arguments` passed through as received.
+    // Its parse drops a top-level `__proto__` key, which would hide it from the
+    // forbidden-key check. The SDK still validates the request against its own
+    // schema before this handler runs.
+    this.server.setRequestHandler(
+      CallToolRequestSchema.extend({
+        params: CallToolRequestSchema.shape.params
+          .omit({ arguments: true })
+          .loose(),
+      }),
+      (request, extra) =>
+        this.dispatchToolCall(
+          request.params.name,
+          request.params.arguments || {},
+          extra?.signal,
+        ),
+    );
   }
 
   /**
@@ -3675,6 +3772,8 @@ export class TastytradeMCPServer {
    *
    *   annotation lookup → read-only gate → rate limit → argument-shape guard →
    *   account-scope gate → handleToolCall → structured-error adaptation.
+   *
+   * The shape guard includes the forbidden-key check.
    */
   private async dispatchToolCall(
     name: string,
@@ -3737,6 +3836,19 @@ export class TastytradeMCPServer {
             `the call stack, so the call is refused before any work is done.`,
           retryable: false,
           hint: "Send the arguments this tool's inputSchema declares; the deepest legitimate shape is a complex order at about six levels.",
+        });
+      }
+      // Refused at every depth: nested keys are altered by the copy and merge paths.
+      const forbiddenKey = forbiddenArgumentKey(args);
+      if (forbiddenKey !== undefined) {
+        throw toolError({
+          code: "validation",
+          message:
+            `Arguments for "${name}" carry a forbidden key at ${forbiddenKey}. ` +
+            `No tool accepts a key named __proto__, constructor or prototype at any depth, ` +
+            `so the call is refused before any work is done.`,
+          retryable: false,
+          hint: "Remove that key and send only the fields this tool's inputSchema declares.",
         });
       }
       // The fifth step. Above the whole switch rather than in the 32 arms that
