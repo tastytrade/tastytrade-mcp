@@ -2756,6 +2756,13 @@ describe("the two unknown-outcome wordings are assigned from the real endpoint s
         sentences.indexOf(verdicts[0]),
       );
 
+      // The token used was consumed, so placing again starts over with a new
+      // dry-run and a new token, never a reused one.
+      expect(hint).toContain(
+        "it may be placed again from scratch, which needs a fresh dry-run and a new confirmation token",
+      );
+      expect(hint).not.toMatch(/same (confirmation )?token/i);
+
       // A resubmission after a confirmed absence keeps the same identifier, so a
       // late first order and its replacement can still be matched up.
       expect(hint).toMatch(

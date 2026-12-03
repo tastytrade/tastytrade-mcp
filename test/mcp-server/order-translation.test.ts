@@ -342,6 +342,27 @@ describe("provenance is discoverable from the read side", () => {
   });
 });
 
+describe("the live-order reads say how they know the list is complete", () => {
+  /**
+   * The unknown-outcome advice tells an agent to read live orders before
+   * placing again, and to count an order as absent only after a read of every
+   * page. Both reads claim every order. That holds only because the server
+   * walks every page, checks the count against total-items and refuses a list
+   * it cannot show is complete, so each description must say all three.
+   */
+  it.each([
+    "tastytrade_get_live_orders",
+    "tastytrade_get_customer_live_orders",
+  ])("%s", (name) => {
+    const description = TOOL_METADATA[name]?.description ?? "";
+    expect(description).toMatch(/\breturns every order\b/i);
+    expect(description).toContain("this server fetches every page");
+    expect(description).toContain("total-items the API sends with each page");
+    expect(description).toContain("no partial list is ever returned");
+    expect(description).not.toMatch(/\bunpaginated\b|\breads one page\b/i);
+  });
+});
+
 describe("buildComplexOrderBody", () => {
   it("stamps the source and the automated flag, unsuppressably", () => {
     // The complex path is a separate builder, so it is a separate assertion:

@@ -573,6 +573,54 @@ function unsentExternalIdentifierRefusal(name: string, args: any): any | null {
   });
 }
 
+const EXTERNAL_IDENTIFIER_MISSPELLINGS = [
+  "external-identifier",
+  "externalIdentifier",
+] as const;
+
+/**
+ * Refuse an identifier sent under a misspelled key to any order tool, or return
+ * null. No tool reads those keys, so the identifier would be dropped while the
+ * order went through without it.
+ */
+function misspelledExternalIdentifierRefusal(
+  name: string,
+  args: any,
+): any | null {
+  if (
+    name !== "tastytrade_dry_run_order" &&
+    name !== "tastytrade_place_order" &&
+    !TOOLS_WITHOUT_EXTERNAL_IDENTIFIER.has(name)
+  ) {
+    return null;
+  }
+  const misspelled = (o: any): string | undefined =>
+    o !== null && typeof o === "object"
+      ? EXTERNAL_IDENTIFIER_MISSPELLINGS.find((k) => o[k] !== undefined)
+      : undefined;
+  let where = misspelled(args) ?? null;
+  if (where === null) {
+    const trigger = misspelled(args?.trigger_order);
+    if (trigger !== undefined) where = `trigger_order.${trigger}`;
+  }
+  if (where === null && Array.isArray(args?.orders)) {
+    const i = args.orders.findIndex((o: any) => misspelled(o) !== undefined);
+    if (i >= 0) where = `orders[${i}].${misspelled(args.orders[i])}`;
+  }
+  if (where === null) return null;
+  return errorResult({
+    code: "validation",
+    message:
+      `${name} has no parameter ${where}, so it is refused rather than ignored. ` +
+      "The parameter is external_identifier, and only tastytrade_dry_run_order " +
+      "and tastytrade_place_order send one.",
+    retryable: false,
+    hint:
+      "Remove the key and call again, or on tastytrade_dry_run_order and " +
+      "tastytrade_place_order send the value as external_identifier.",
+  });
+}
+
 /**
  * Refuse a complex order whose COMPONENTS are not orders — the same fault as
  * {@link legsShapeError}, one level up, at the fourth caller-controlled `.map`.
@@ -5238,6 +5286,11 @@ export class TastytradeMCPServer {
   ): Promise<any> {
     // Before any arm runs, so the refusal precedes every order request and
     // every token consumption on the routes it covers.
+    const misspelledIdentifier = misspelledExternalIdentifierRefusal(
+      name,
+      args,
+    );
+    if (misspelledIdentifier) return misspelledIdentifier;
     const unsentIdentifier = unsentExternalIdentifierRefusal(name, args);
     if (unsentIdentifier) return unsentIdentifier;
     switch (name) {

@@ -1332,6 +1332,95 @@ describe("external_identifier is refused where it would be dropped", () => {
   );
 });
 
+describe("a misspelled external_identifier key is refused, not dropped", () => {
+  /**
+   * No tool reads `external-identifier` or `externalIdentifier`, so before this
+   * the order went through and the identifier was lost without a word.
+   */
+  const FLOWS: ReadonlyArray<{
+    dryRun: string;
+    submit: string;
+    routes: () => Route[];
+    args: () => Record<string, unknown>;
+  }> = [
+    {
+      dryRun: "tastytrade_dry_run_order",
+      submit: "tastytrade_place_order",
+      routes: () => orderRoutes(),
+      args: () => orderArgs(),
+    },
+    {
+      dryRun: "tastytrade_dry_run_replace_order",
+      submit: "tastytrade_replace_order",
+      routes: replaceRoutes,
+      args: () => ({
+        account_number: ACCT,
+        order_id: ORDER_ID,
+        order_type: "Limit",
+        time_in_force: "Day",
+        price: "1.03",
+        price_effect: "Debit",
+      }),
+    },
+  ];
+  const CASES = FLOWS.flatMap((flow) =>
+    ["external-identifier", "externalIdentifier"].map((key) => ({
+      ...flow,
+      key,
+    })),
+  );
+
+  it.each(CASES)(
+    "$dryRun refuses $key before any request",
+    async ({ dryRun, routes, args, key }) => {
+      const h = await boot(routes());
+
+      const err = await callError(h, dryRun, { ...args(), [key]: "intent-A" });
+
+      expect(err.code).toBe("validation");
+      expect(err.message).toContain(`${dryRun} has no parameter ${key}`);
+      expect(err.message).toContain("The parameter is external_identifier");
+      expect(h.requests).toEqual([]);
+    },
+  );
+
+  it.each(CASES)(
+    "$submit refuses $key without spending the token",
+    async ({ dryRun, submit, routes, args, key }) => {
+      const h = await boot(routes());
+      const token = await issuedToken(h, dryRun, args());
+      const sentBefore = h.requests.length;
+
+      const err = await callError(h, submit, {
+        ...args(),
+        [key]: "intent-A",
+        confirmation_token: token,
+      });
+      expect(err.code).toBe("validation");
+      expect(err.message).toContain(`${submit} has no parameter ${key}`);
+      expect(err.message).toContain("The parameter is external_identifier");
+      expect(h.requests).toHaveLength(sentBefore);
+
+      await callOk(h, submit, { ...args(), confirmation_token: token });
+      expect(liveWrites(h)).toHaveLength(1);
+    },
+  );
+
+  it("refuses a misspelled key on a complex-order component", async () => {
+    const h = await boot(complexRoutes());
+    const a: Record<string, any> = complexArgs();
+    const err = await callError(h, "tastytrade_dry_run_complex_order", {
+      ...a,
+      orders: [a.orders[0], { ...a.orders[1], externalIdentifier: "intent-A" }],
+    });
+    expect(err.code).toBe("validation");
+    expect(err.message).toContain(
+      "has no parameter orders[1].externalIdentifier",
+    );
+    expect(h.requests).toEqual([]);
+  });
+});
+
 // ---------------------------------------------------------------------------
 // 5. Canonicalization — the flip side: logically identical args must pass
 // ---------------------------------------------------------------------------
