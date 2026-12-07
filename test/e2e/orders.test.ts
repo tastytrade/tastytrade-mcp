@@ -28,6 +28,13 @@ import { _resetRateLimitsForTest } from "../../src/safety/rate-limit.js";
 import { _resetTokensForTest } from "../../src/safety/confirmation.js";
 import { MCP_ORDER_SOURCE } from "../../src/mcp-server/index.js";
 
+/**
+ * Order searches that name no start get one 30 days back from today (UTC), so
+ * the tests that check it pin the clock and expect a literal date.
+ */
+const PINNED_NOW = Date.parse("2026-03-15T12:00:00.000Z");
+const DEFAULT_START_DATE = "2026-02-13";
+
 const ACCT = "5WX00001";
 const ORDER_ID = "1075264";
 const COMPLEX_ID = "56544";
@@ -70,6 +77,7 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
+  jest.restoreAllMocks();
   await h?.close();
   h = undefined;
   for (const [key, value] of Object.entries(priorEnv)) {
@@ -236,6 +244,7 @@ describe("order search: tastytrade_search_orders / tastytrade_get_orders", () =>
   });
 
   it("treats tastytrade_get_orders as a byte-identical deprecated alias", async () => {
+    jest.spyOn(Date, "now").mockReturnValue(PINNED_NOW);
     h = await createHarness({
       routes: [
         {
@@ -258,11 +267,13 @@ describe("order search: tastytrade_search_orders / tastytrade_get_orders", () =>
     expect(h.requests[1].params).toEqual({
       "status[]": ["Filled"],
       "per-page": 5,
+      "start-date": DEFAULT_START_DATE,
     });
     expect(viaAlias).toEqual(viaSearch);
   });
 
-  it("sends no query params when only the account is given", async () => {
+  it("adds only the default start-date when only the account is given", async () => {
+    jest.spyOn(Date, "now").mockReturnValue(PINNED_NOW);
     h = await createHarness({
       routes: [
         {
@@ -276,7 +287,9 @@ describe("order search: tastytrade_search_orders / tastytrade_get_orders", () =>
     expect(
       await callOk(h, "tastytrade_get_orders", { account_number: ACCT }),
     ).toEqual([]);
-    expect(requestFor(h, "GET", `/accounts/${ACCT}/orders`).params).toEqual({});
+    expect(requestFor(h, "GET", `/accounts/${ACCT}/orders`).params).toEqual({
+      "start-date": DEFAULT_START_DATE,
+    });
   });
 });
 
@@ -337,6 +350,7 @@ describe("order read: tastytrade_get_order / tastytrade_get_live_orders", () => 
 
 describe("customer-level order tools", () => {
   it("search_customer_orders GETs /customers/{id}/orders with account-numbers[] + status[]", async () => {
+    jest.spyOn(Date, "now").mockReturnValue(PINNED_NOW);
     const fixture = loadFixture("tastytrade_search_customer_orders") as {
       items: Array<Record<string, unknown>>;
     };
@@ -367,6 +381,7 @@ describe("customer-level order tools", () => {
       "status[]": ["Live"],
       "underlying-symbol": "AAPL",
       "per-page": 10,
+      "start-date": DEFAULT_START_DATE,
     });
     expectKebabOnly(req);
     expect(result).toEqual(fixture.items);
