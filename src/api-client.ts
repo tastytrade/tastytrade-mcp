@@ -649,6 +649,52 @@ function envelopeDataOrBody(response: AxiosResponse): any {
 }
 
 /**
+ * API version 20261012 requires `start-date` or `start-at` on order searches
+ * (400 without one). When the caller sends neither, search this many days
+ * back. The server sends today's date as Accept-Version, so it has been on
+ * 20261012 since that version went live on 2026-10-12.
+ */
+export const DEFAULT_ORDER_SEARCH_DAYS = 30;
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Order-search params with a default start added, unless they already carry a
+ * non-blank `start-date` or `start-at`. A null, empty or blank start or end is
+ * dropped rather than sent. The start is DEFAULT_ORDER_SEARCH_DAYS before the
+ * earlier of now and the end the caller gave: `start-at` from `end-at` (the
+ * API ignores `end-at` once `start-date` is present), else `start-date` from
+ * `end-date`, else from today (UTC).
+ */
+export function withDefaultOrderSearchStart(
+  params?: Record<string, unknown>,
+): Record<string, unknown> {
+  const out = { ...(params ?? {}) };
+  const given = (key: string) => {
+    const value = out[key];
+    if (typeof value === "string") return value.trim() !== "";
+    return value !== undefined && value !== null;
+  };
+  for (const key of ["start-date", "start-at", "end-date", "end-at"]) {
+    if (!given(key)) delete out[key];
+  }
+  if (given("start-date") || given("start-at")) return out;
+  const now = Date.now();
+  const window = DEFAULT_ORDER_SEARCH_DAYS * DAY_MS;
+  const endAt = given("end-at") ? Date.parse(String(out["end-at"])) : NaN;
+  if (!Number.isNaN(endAt)) {
+    out["start-at"] = new Date(Math.min(endAt, now) - window).toISOString();
+    return out;
+  }
+  const endDate = given("end-date")
+    ? Date.parse(`${String(out["end-date"])}T00:00:00Z`)
+    : NaN;
+  const end = Number.isNaN(endDate) ? now : Math.min(endDate, now);
+  out["start-date"] = new Date(end - window).toISOString().slice(0, 10);
+  return out;
+}
+
+/**
  * The entity a state-changing 2xx is REQUIRED to carry, or a refusal.
  *
  * `assertReadableResponse` has already turned away any 2xx with no `data` member,
@@ -1732,7 +1778,7 @@ export class TastytradeClient {
     const response = await this.client.get(
       apiPath(["/accounts/", seg("account_number", accountNumber), "/orders"]),
       {
-        params: params ?? {},
+        params: withDefaultOrderSearchStart(params),
       },
     );
     return envelopeItemsOrBody(response);
@@ -1755,7 +1801,7 @@ export class TastytradeClient {
     const response = await this.client.get(
       apiPath(["/customers/", seg("customer_id", customerId), "/orders"]),
       {
-        params: params ?? {},
+        params: withDefaultOrderSearchStart(params),
       },
     );
     return envelopeItemsOrBody(response);

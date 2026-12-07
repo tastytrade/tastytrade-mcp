@@ -37,7 +37,10 @@ import {
   type Harness,
   type Route,
 } from "./harness.js";
-import { TastytradeClient } from "../../src/api-client.js";
+import {
+  TastytradeClient,
+  DEFAULT_ORDER_SEARCH_DAYS,
+} from "../../src/api-client.js";
 import { _resetRateLimitsForTest } from "../../src/safety/rate-limit.js";
 import {
   _resetTokensForTest,
@@ -399,6 +402,13 @@ function callLine(id: number, name: string, argsJson: string): string {
 // ===========================================================================
 // 1. Prototype pollution through the translation seam
 // ===========================================================================
+
+/** The start-date the client gives an order search that names no start. */
+function defaultStartDate(): string {
+  return new Date(Date.now() - DEFAULT_ORDER_SEARCH_DAYS * 24 * 60 * 60 * 1000)
+    .toISOString()
+    .slice(0, 10);
+}
 
 describe("prototype pollution through the translation seam", () => {
   /**
@@ -1169,6 +1179,7 @@ describe("type confusion between the declared schema and what arrives", () => {
     // the wire regardless, so this is a correctly encoded request, not a
     // coercion the server invented.
     expect(h.lastRequest()!.params).toEqual({
+      "start-date": defaultStartDate(),
       "per-page": "50",
       "page-offset": "0",
     });

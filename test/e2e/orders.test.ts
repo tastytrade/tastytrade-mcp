@@ -26,7 +26,15 @@ import { createHarness, callOk, callError, loadFixture } from "./harness.js";
 import type { Harness, RecordedRequest, Route } from "./harness.js";
 import { _resetRateLimitsForTest } from "../../src/safety/rate-limit.js";
 import { _resetTokensForTest } from "../../src/safety/confirmation.js";
+import { DEFAULT_ORDER_SEARCH_DAYS } from "../../src/api-client.js";
 import { MCP_ORDER_SOURCE } from "../../src/mcp-server/index.js";
+
+/** The start-date the client gives an order search that names no start. */
+function defaultStartDate(): string {
+  return new Date(Date.now() - DEFAULT_ORDER_SEARCH_DAYS * 24 * 60 * 60 * 1000)
+    .toISOString()
+    .slice(0, 10);
+}
 
 const ACCT = "5WX00001";
 const ORDER_ID = "1075264";
@@ -258,11 +266,12 @@ describe("order search: tastytrade_search_orders / tastytrade_get_orders", () =>
     expect(h.requests[1].params).toEqual({
       "status[]": ["Filled"],
       "per-page": 5,
+      "start-date": defaultStartDate(),
     });
     expect(viaAlias).toEqual(viaSearch);
   });
 
-  it("sends no query params when only the account is given", async () => {
+  it("adds only the default start-date when only the account is given", async () => {
     h = await createHarness({
       routes: [
         {
@@ -276,7 +285,9 @@ describe("order search: tastytrade_search_orders / tastytrade_get_orders", () =>
     expect(
       await callOk(h, "tastytrade_get_orders", { account_number: ACCT }),
     ).toEqual([]);
-    expect(requestFor(h, "GET", `/accounts/${ACCT}/orders`).params).toEqual({});
+    expect(requestFor(h, "GET", `/accounts/${ACCT}/orders`).params).toEqual({
+      "start-date": defaultStartDate(),
+    });
   });
 });
 
@@ -367,6 +378,7 @@ describe("customer-level order tools", () => {
       "status[]": ["Live"],
       "underlying-symbol": "AAPL",
       "per-page": 10,
+      "start-date": defaultStartDate(),
     });
     expectKebabOnly(req);
     expect(result).toEqual(fixture.items);
