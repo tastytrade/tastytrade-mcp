@@ -1391,7 +1391,7 @@ export function inspectRefreshTokenClaims(
       // TASTYTRADE_API_URL, one from a claim inside their own refresh token —
       // so both are bounded before they are quoted, exactly as check 2 bounds
       // the host it prints.
-      const shownIss = clipHostForMessage(issHost);
+      const shownIss = clipHostForMessage(normaliseHostname(issHost));
       const shownApi = clipHostForMessage(endpoint.target.host);
       const bothKnown =
         (issEnv === "production" || issEnv === "sandbox") &&

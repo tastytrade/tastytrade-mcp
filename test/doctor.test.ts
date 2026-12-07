@@ -1158,9 +1158,11 @@ describe("check 5: refresh-token claims", () => {
       { [API_ENV_VAR]: "production" },
     );
     expect(check.status).toBe("pass");
-    expect(check.details.join("\n")).toContain(
-      "is tastytrade's production issuer, which matches the production endpoint",
+    const rendered = check.details.join("\n");
+    expect(rendered).toContain(
+      "`iss` host api.tastytrade.com is tastytrade's production issuer, which matches the production endpoint",
     );
+    expect(rendered).not.toContain("host api.tastytrade.com. is");
   });
 
   it("fails a production token issued by api.tastytrade.com against the sandbox", () => {
@@ -1183,6 +1185,28 @@ describe("check 5: refresh-token claims", () => {
     const rendered = check.details.join("\n");
     expect(rendered).toContain("vendor-internal alias");
     expect(rendered).toContain("DIFFERENT domains");
+  });
+
+  it("warns, not passes, when neither the issuer nor the endpoint is known", () => {
+    const check = claimsFor(
+      { iss: "https://auth.example.com", aud: CLIENT_ID },
+      { TASTYTRADE_API_URL: "https://gateway.example.net" },
+    );
+    expect(check.status).toBe("warn");
+    expect(check.details.join("\n")).not.toContain("matches the");
+  });
+
+  it.each([
+    "https://api.tastytrade.com.evil.com",
+    "https://evilapi.tastytrade.com",
+    "https://api.cert.tastytrade.com",
+  ])("warns for the look-alike issuer %s against production", (iss) => {
+    const check = claimsFor(
+      { iss, aud: CLIENT_ID },
+      { [API_ENV_VAR]: "production" },
+    );
+    expect(check.status).toBe("warn");
+    expect(check.details.join("\n")).not.toContain("issuer, which matches");
   });
 
   it("notes rather than fails when iss is not a URL", () => {
