@@ -14,6 +14,7 @@ import type { InternalAxiosRequestConfig } from "axios";
 import {
   TastytradeClient,
   DEFAULT_ORDER_SEARCH_DAYS,
+  withDefaultOrderSearchStart,
 } from "../../src/api-client.js";
 import type { HttpAdapter } from "../../src/api-client.js";
 
@@ -156,6 +157,21 @@ describe("order search default start", () => {
     expect(params(seen[0])).toEqual({ "start-date": "2026-02-13" });
   });
 
+  it("accepts an end-at with an hh:mm offset, minute precision or a fraction", async () => {
+    jest.spyOn(Date, "now").mockReturnValue(LATER);
+    const { client, seen } = recordingClient();
+    await client.searchOrders(ACCOUNT, {
+      "end-at": "2026-03-31T20:00:00-05:00",
+    });
+    await client.searchOrders(ACCOUNT, { "end-at": "2026-03-31T20:00Z" });
+    await client.searchOrders(ACCOUNT, {
+      "end-at": "2026-03-31T20:00:00.250Z",
+    });
+    expect(params(seen[0])["start-at"]).toBe("2026-03-02T01:00:00.000Z");
+    expect(params(seen[1])["start-at"]).toBe("2026-03-01T20:00:00.000Z");
+    expect(params(seen[2])["start-at"]).toBe("2026-03-01T20:00:00.250Z");
+  });
+
   it("leaves a search that already names a start alone", async () => {
     const { client, seen } = recordingClient();
     await client.searchOrders(ACCOUNT, { "start-at": "2026-01-01T00:00:00Z" });
@@ -167,6 +183,95 @@ describe("order search default start", () => {
     expect(params(seen[1])).toEqual({
       "start-date": "2025-01-01",
       "end-date": "2025-06-30",
+    });
+  });
+});
+
+/**
+ * An end the helper cannot read gets no default. A start guessed from today
+ * could fall after the caller's end, so the search would come back empty with
+ * no sign anything was wrong; sent as given, the API refuses it instead.
+ */
+describe("order search with an end that is not a strict date", () => {
+  const BAD_END_DATES = [
+    "2025-01-31T00:00:00Z",
+    " 2025-01-31",
+    "2025-1-5",
+    "20250131",
+    "01/31/2025",
+    "2025-02-30",
+    "2025-13-01",
+    "-271821-04-20",
+    "+275760-09-13",
+  ];
+  const BAD_END_ATS = [
+    "2026-03-31 20:00:00",
+    "2026-03-31T20:00:00",
+    "2026-03-31",
+    "2026-03-31T20:00:00+0500",
+    "2026-02-30T20:00:00Z",
+    "2026-03-31T24:00:00Z",
+    "2026-03-31T20:00:00+24:00",
+    "-271821-04-20T00:00:00Z",
+    "+275761-01-01T00:00:00Z",
+  ];
+
+  it.each(BAD_END_DATES)("adds no start for end-date %j", async (end) => {
+    jest.spyOn(Date, "now").mockReturnValue(NOW);
+    const { client, seen } = recordingClient();
+    await client.searchOrders(ACCOUNT, { "end-date": end });
+    expect(params(seen[0])).toEqual({ "end-date": end });
+  });
+
+  it.each(BAD_END_ATS)("adds no start for end-at %j", async (end) => {
+    jest.spyOn(Date, "now").mockReturnValue(NOW);
+    const { client, seen } = recordingClient();
+    await client.searchCustomerOrders("me", { "end-at": end });
+    expect(params(seen[0])).toEqual({ "end-at": end });
+  });
+
+  it("adds no start when either end is unreadable, even if the other is fine", async () => {
+    jest.spyOn(Date, "now").mockReturnValue(NOW);
+    const { client, seen } = recordingClient();
+    await client.searchOrders(ACCOUNT, {
+      "end-date": "2026-03-10",
+      "end-at": "2026-03-10 20:00:00",
+    });
+    await client.searchOrders(ACCOUNT, {
+      "end-date": "03/10/2026",
+      "end-at": "2026-03-10T20:00:00Z",
+    });
+    expect(params(seen[0])).toEqual({
+      "end-date": "2026-03-10",
+      "end-at": "2026-03-10 20:00:00",
+    });
+    expect(params(seen[1])).toEqual({
+      "end-date": "03/10/2026",
+      "end-at": "2026-03-10T20:00:00Z",
+    });
+  });
+
+  it("adds no start, and does not throw, for a non-string end", () => {
+    jest.spyOn(Date, "now").mockReturnValue(NOW);
+    const unprintable = { toString: 1 };
+    expect(withDefaultOrderSearchStart({ "end-date": 20250131 })).toEqual({
+      "end-date": 20250131,
+    });
+    expect(withDefaultOrderSearchStart({ "end-at": unprintable })).toEqual({
+      "end-at": unprintable,
+    });
+  });
+
+  it("adds no start when 30 days back would fall before year 0", async () => {
+    const { client, seen } = recordingClient();
+    await client.searchOrders(ACCOUNT, { "end-date": "0000-01-10" });
+    await client.searchOrders(ACCOUNT, { "end-at": "0000-01-10T00:00:00Z" });
+    await client.searchOrders(ACCOUNT, { "end-date": "0000-01-31" });
+    expect(params(seen[0])).toEqual({ "end-date": "0000-01-10" });
+    expect(params(seen[1])).toEqual({ "end-at": "0000-01-10T00:00:00Z" });
+    expect(params(seen[2])).toEqual({
+      "end-date": "0000-01-31",
+      "start-date": "0000-01-01",
     });
   });
 });

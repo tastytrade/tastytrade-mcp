@@ -658,13 +658,38 @@ export const DEFAULT_ORDER_SEARCH_DAYS = 30;
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
+/** Epoch ms of a real calendar day written strictly as YYYY-MM-DD, else NaN. */
+function calendarDayMs(value: unknown): number {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+    return NaN;
+  }
+  const ms = Date.parse(`${value}T00:00:00Z`);
+  // Date.parse rolls 2025-02-30 over to March; the round trip refuses it.
+  return !Number.isNaN(ms) && new Date(ms).toISOString().startsWith(value)
+    ? ms
+    : NaN;
+}
+
+const ZONED_TIME =
+  /^T([01]\d|2[0-3]):[0-5]\d(:[0-5]\d(\.\d+)?)?(Z|[+-]([01]\d|2[0-3]):[0-5]\d)$/;
+
+/** Epoch ms of an ISO 8601 date-time with a Z or ±hh:mm zone, else NaN. */
+function zonedInstantMs(value: unknown): number {
+  if (typeof value !== "string") return NaN;
+  if (Number.isNaN(calendarDayMs(value.slice(0, 10)))) return NaN;
+  return ZONED_TIME.test(value.slice(10)) ? Date.parse(value) : NaN;
+}
+
 /**
  * Order-search params with a default start added, unless they already carry a
  * non-blank `start-date` or `start-at`. A null, empty or blank start or end is
  * dropped rather than sent. The start is DEFAULT_ORDER_SEARCH_DAYS before the
  * earlier of now and the end the caller gave: `start-at` from `end-at` (the
  * API ignores `end-at` once `start-date` is present), else `start-date` from
- * `end-date`, else from today (UTC).
+ * `end-date`, else from today (UTC). An end that is not a YYYY-MM-DD
+ * `end-date` or a zoned ISO 8601 `end-at` gets no default: a start guessed
+ * from today could fall after the caller's end and silently return nothing,
+ * while the request as given gets the API's own refusal.
  */
 export function withDefaultOrderSearchStart(
   params?: Record<string, unknown>,
@@ -679,18 +704,18 @@ export function withDefaultOrderSearchStart(
     if (!given(key)) delete out[key];
   }
   if (given("start-date") || given("start-at")) return out;
-  const now = Date.now();
-  const window = DEFAULT_ORDER_SEARCH_DAYS * DAY_MS;
-  const endAt = given("end-at") ? Date.parse(String(out["end-at"])) : NaN;
-  if (!Number.isNaN(endAt)) {
-    out["start-at"] = new Date(Math.min(endAt, now) - window).toISOString();
-    return out;
-  }
+  const endAt = given("end-at") ? zonedInstantMs(out["end-at"]) : undefined;
   const endDate = given("end-date")
-    ? Date.parse(`${String(out["end-date"])}T00:00:00Z`)
-    : NaN;
-  const end = Number.isNaN(endDate) ? now : Math.min(endDate, now);
-  out["start-date"] = new Date(end - window).toISOString().slice(0, 10);
+    ? calendarDayMs(out["end-date"])
+    : undefined;
+  if (Number.isNaN(endAt) || Number.isNaN(endDate)) return out;
+  const now = Date.now();
+  const anchor = Math.min(endAt ?? endDate ?? now, now);
+  const start = new Date(anchor - DEFAULT_ORDER_SEARCH_DAYS * DAY_MS);
+  // A start before year 0 would need a signed six-digit year; send as given.
+  if (start.getUTCFullYear() < 0) return out;
+  if (endAt !== undefined) out["start-at"] = start.toISOString();
+  else out["start-date"] = start.toISOString().slice(0, 10);
   return out;
 }
 
