@@ -80,6 +80,11 @@ import {
 import { consumeToken, issueToken } from "../safety/confirmation.js";
 import { PACKAGE_VERSION } from "../version.js";
 import {
+  resolveMaxResultBytes,
+  resourceCapRefusal,
+  resultCapRefusal,
+} from "./result-cap.js";
+import {
   InFlight,
   OwedResponses,
   SHUTDOWN_FLUSH_MS,
@@ -3267,7 +3272,7 @@ export const MCP_ERROR_INTERNAL = -32603;
 
 /**
  * The JSON-RPC code a `resources/read` failure reports, given the taxonomy code
- * the failure classified as. Only two of the nine map onto a JSON-RPC code with
+ * the failure classified as. Only two of the codes map onto a JSON-RPC code with
  * a defined meaning; the rest stay InternalError and rely on `data.code`.
  */
 function rpcCodeForResourceError(code: ToolError["code"]): number {
@@ -3357,6 +3362,8 @@ export class TastytradeMCPServer {
    * built here, and the transport change that would make it a publish blocker.
    */
   private readonly accountScope: AccountScope;
+  /** The largest read result returned, in compact-JSON bytes. Set once, at startup. */
+  private readonly maxResultBytes: number;
   /**
    * The tool calls that have started and not finished. Closed by
    * {@link beginShutdown}, after which `dispatchToolCall` refuses every new call.
@@ -3388,6 +3395,7 @@ export class TastytradeMCPServer {
     clientOptions?: TastytradeClientOptions,
   ) {
     this.readOnlyMode = isReadOnlyModeEnabled();
+    this.maxResultBytes = resolveMaxResultBytes();
 
     // Initialize client with config or environment variables. Credentials come
     // from the environment only — there is no tool that can set them at
@@ -3613,6 +3621,19 @@ export class TastytradeMCPServer {
           // wrote, so bounding them would clip the server's own documentation
           // for no gain.
           const boundedBody = boundedDeep(data, RESULT_BOUNDS);
+          // The same size limit a read tool has, measured the same way: the body
+          // as compact JSON. Only this branch is measured: the static resources
+          // are compiled-in markdown of a fixed size.
+          const tooLarge = resourceCapRefusal(
+            boundedBody.value,
+            this.maxResultBytes,
+          );
+          if (tooLarge) {
+            throw protocolError(
+              rpcCodeForResourceError(tooLarge.code),
+              tooLarge,
+            );
+          }
           return {
             contents: [
               {
@@ -4058,6 +4079,15 @@ export class TastytradeMCPServer {
           // once, inside boundResultContent, and its verdict travels here as
           // `firstIsJson`.
         }
+      }
+      // The size limit, on READ tools only: the bounded payload as compact JSON,
+      // measured before the provenance block is appended because that block is
+      // not part of the payload. A write or destructive result is never refused
+      // here: the change has already happened, and an agent told that a call
+      // failed may repeat it.
+      if (result && !result.isError && accessClassFor(annotations) === "read") {
+        const refusal = resultCapRefusal(result, name, this.maxResultBytes);
+        if (refusal) throw toolError(refusal);
       }
       // The provenance marker goes on last, so the block it appends is not
       // itself parsed, bounded, or mirrored.
