@@ -3,6 +3,7 @@
  * Handles tool registration and request routing
  */
 
+import type { Readable, Writable } from "node:stream";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import {
@@ -78,6 +79,15 @@ import {
 } from "../safety/bounded-text.js";
 import { consumeToken, issueToken } from "../safety/confirmation.js";
 import { PACKAGE_VERSION } from "../version.js";
+import {
+  InFlight,
+  OwedResponses,
+  SHUTDOWN_FLUSH_MS,
+  UNRECOGNISED_TOOL,
+  installShutdownHandlers,
+  shuttingDownRefusal,
+} from "../shutdown.js";
+import type { DrainOutcome, RunningCall, ShutdownSignal } from "../shutdown.js";
 // The closed map both surfaces on the /market-data/by-type instrument-type
 // dimension read. It lives beside `InstrumentType`, whose wire values it is
 // keyed on — see MARKET_DATA_TYPE_PARAMS for why one copy matters.
@@ -596,15 +606,35 @@ export function validateComplexLegQuantities(
  * is irreducible, and api-client's unknown-outcome envelope is the right way to
  * describe a request already on the wire.
  *
+ * The same check covers the server being told to stop: `shuttingDown` is the
+ * server's own state, read here rather than folded into `signal`. On stdio a stop
+ * signal means the client is leaving, so an order it would never hear about is
+ * not started.
+ *
  * The CANCELS are deliberately not gated: refusing to cancel because the client
  * stopped listening leaves a working order live. A cancel reduces exposure and
  * cannot create an obligation, so when in doubt, send it.
  */
 function assertCallerStillWaiting(
   signal: AbortSignal | undefined,
+  shuttingDown: boolean,
   what: string,
 ): void {
-  if (signal?.aborted !== true) return;
+  if (signal?.aborted !== true) {
+    if (!shuttingDown) return;
+    // Told to stop (SIGTERM / SIGINT) during the pre-submit checks.
+    throw toolError({
+      code: "request_cancelled",
+      message:
+        `This server began shutting down before ${what} was sent, so it was NOT sent ` +
+        `and no order was created or changed.`,
+      retryable: false,
+      hint:
+        "Nothing was dispatched, so there is nothing to reconcile. The confirmation " +
+        "token was consumed before this point and does not survive the restart: once " +
+        "the server is running again, run the matching dry_run_* tool and use the new token.",
+    });
+  }
   throw toolError({
     code: "request_cancelled",
     message:
@@ -3270,6 +3300,39 @@ function protocolError(rpcCode: number, err: ToolError): Error {
   });
 }
 
+/** What `run()` talks to; each member defaults to the real one. For tests. */
+export interface RunIo {
+  stdin?: Readable;
+  stdout?: Writable;
+  process?: {
+    on(signal: ShutdownSignal, listener: () => void): unknown;
+    exit(code: number): void;
+  };
+}
+
+/**
+ * Resolve once everything written to `output` so far has been processed, or after
+ * `SHUTDOWN_FLUSH_MS` if it has not (a client that has stopped reading must not
+ * hold the exit). An empty write is queued behind the earlier ones, so its
+ * callback is the signal. Never rejects.
+ */
+async function flushWrites(output: Writable): Promise<void> {
+  if (output.destroyed || output.writableEnded) return;
+  await new Promise<void>((resolve) => {
+    const timer = setTimeout(resolve, SHUTDOWN_FLUSH_MS);
+    timer.unref();
+    const done = (): void => {
+      clearTimeout(timer);
+      resolve();
+    };
+    try {
+      output.write("", done);
+    } catch {
+      done();
+    }
+  });
+}
+
 export class TastytradeMCPServer {
   private server: Server;
   private client: TastytradeClient;
@@ -3294,6 +3357,24 @@ export class TastytradeMCPServer {
    * built here, and the transport change that would make it a publish blocker.
    */
   private readonly accountScope: AccountScope;
+  /**
+   * The tool calls that have started and not finished. Closed by
+   * {@link beginShutdown}, after which `dispatchToolCall` refuses every new call.
+   */
+  private readonly inFlight = new InFlight();
+  /**
+   * The answers owed for admitted calls. A call stays counted in `inFlight` until
+   * its response has been written, not merely until its handler returned, so a
+   * drain that finishes cannot close the connection under an unsent result.
+   */
+  private readonly owedResponses = new OwedResponses();
+  /** Waits for what `run()` has written to its output to be accepted. Set by `run()`. */
+  private flushOutput: (() => Promise<void>) | undefined;
+  /**
+   * Set when shutdown begins. A submit still in its pre-submit checks reads it
+   * (see `assertCallerStillWaiting`) and is refused rather than sent.
+   */
+  private shuttingDown = false;
 
   /**
    * @param config      Explicit configuration. Omit to read the environment.
@@ -3718,6 +3799,7 @@ export class TastytradeMCPServer {
           request.params.name,
           request.params.arguments || {},
           extra?.signal,
+          extra?.requestId,
         ),
     );
   }
@@ -3776,8 +3858,44 @@ export class TastytradeMCPServer {
    *   account-scope gate → handleToolCall → structured-error adaptation.
    *
    * The shape guard includes the forbidden-key check.
+   *
+   * Admission comes before all of it. Once shutdown has begun a call is refused
+   * here, before any lookup, charge or account check, so a refused call costs
+   * nothing and sends nothing; a call already admitted runs to its end and is
+   * counted until it does.
    */
   private async dispatchToolCall(
+    name: string,
+    args: any,
+    signal?: AbortSignal,
+    requestId?: string | number,
+  ): Promise<any> {
+    // Listed by name in the shutdown log. Only a registered tool's own name goes in,
+    // never the caller's text, and never an argument.
+    const known = lookupRegistered(TOOL_ANNOTATIONS, name);
+    const release = this.inFlight.admit(
+      known
+        ? {
+            tool: name,
+            mayChangeAccount: accessClassFor(known) !== "read",
+          }
+        : { tool: UNRECOGNISED_TOOL, mayChangeAccount: false },
+    );
+    if (release === null) {
+      return sanitizedErrorResult(adaptError(toolError(shuttingDownRefusal())));
+    }
+    // The slot is handed to `owedResponses` when the call ends and released when the
+    // response has been written (see OwedResponses), unless the call throws before
+    // returning, in which case the SDK answers with an error and `sent` releases it.
+    try {
+      return await this.runToolCall(name, args, signal);
+    } finally {
+      this.owedResponses.hold(requestId, release, signal);
+    }
+  }
+
+  /** The pre-flight and dispatch for one admitted call. See {@link dispatchToolCall}. */
+  private async runToolCall(
     name: string,
     args: any,
     signal?: AbortSignal,
@@ -5272,7 +5390,7 @@ export class TastytradeMCPServer {
           orderBody,
           tokenEntry.dryRunResult as any,
         );
-        assertCallerStillWaiting(signal, "the order");
+        assertCallerStillWaiting(signal, this.shuttingDown, "the order");
         const sent = await sendAfterTokenSpent(() =>
           this.client.placeOrder(args.account_number, orderBody),
         );
@@ -5469,7 +5587,7 @@ export class TastytradeMCPServer {
           args.account_number,
           tokenEntry.dryRunResult,
         );
-        assertCallerStillWaiting(signal, "the order edit");
+        assertCallerStillWaiting(signal, this.shuttingDown, "the order edit");
         const sent = await sendAfterTokenSpent(() =>
           this.client.editOrder(
             args.account_number,
@@ -5525,7 +5643,11 @@ export class TastytradeMCPServer {
           args.account_number,
           tokenEntry.dryRunResult,
         );
-        assertCallerStillWaiting(signal, "the order replacement");
+        assertCallerStillWaiting(
+          signal,
+          this.shuttingDown,
+          "the order replacement",
+        );
         const sent = await sendAfterTokenSpent(() =>
           this.client.replaceOrder(args.account_number, args.order_id, body),
         );
@@ -5652,7 +5774,11 @@ export class TastytradeMCPServer {
           body as OutboundOrderBody,
           tokenEntry.dryRunResult as any,
         );
-        assertCallerStillWaiting(signal, "the complex order");
+        assertCallerStillWaiting(
+          signal,
+          this.shuttingDown,
+          "the complex order",
+        );
         const sent = await sendAfterTokenSpent(() =>
           this.client.placeComplexOrder(args.account_number, body),
         );
@@ -5742,7 +5868,11 @@ export class TastytradeMCPServer {
           args.account_number,
           tokenEntry.dryRunResult,
         );
-        assertCallerStillWaiting(signal, "the complex-order edit");
+        assertCallerStillWaiting(
+          signal,
+          this.shuttingDown,
+          "the complex-order edit",
+        );
         const sent = await sendAfterTokenSpent(() =>
           this.client.editComplexOrder(
             args.account_number,
@@ -6414,18 +6544,70 @@ export class TastytradeMCPServer {
    * origin only: `apiUrl` may carry credentials in its userinfo, which
    * `apiEndpointForDisplay` strips.
    *
-   * NOT DONE HERE, DELIBERATELY: there is no SIGTERM/SIGINT handler and no per-order
-   * audit line. A signal handler worth having must decide what to do about an
-   * in-flight write, and a per-order record must decide where it is written and what
-   * happens when that fails, on a server whose one output channel is reserved for the
-   * protocol. So there is no audit trail and no local record that any order was
-   * placed; reconstructing what this server did means reading the account. That is a
-   * real limitation, not an oversight.
+   * On SIGTERM or SIGINT the server stops starting tool calls, lets the ones already
+   * running finish (bounded, see `SHUTDOWN_DRAIN_MS`), closes the transport and
+   * exits; see src/shutdown.ts. The handlers are installed here, after `connect`,
+   * and not in `connect()`, which a test or an embedding host calls and which must
+   * not touch the process.
+   *
+   * NOT DONE HERE, DELIBERATELY: there is no per-order audit line. A per-order
+   * record must decide where it is written and what happens when that fails, on a
+   * server whose one output channel is reserved for the protocol. So there is no
+   * audit trail and no local record that any order was placed; reconstructing what
+   * this server did means reading the account. That is a real limitation, not an
+   * oversight.
+   *
+   * `io` replaces the streams and the process, for tests. Omit it in production.
    */
-  async run() {
-    const transport = new StdioServerTransport();
-    await this.server.connect(transport);
+  async run(io: RunIo = {}) {
+    const transport = new StdioServerTransport(io.stdin, io.stdout);
+    const output = io.stdout ?? process.stdout;
+    this.flushOutput = () => flushWrites(output);
+    await this.connect(transport);
     console.error(startupBanner(this.apiEndpointLabel, this.readOnlyMode));
+    const proc = io.process ?? {
+      on: (signal: ShutdownSignal, listener: () => void) =>
+        process.on(signal, listener),
+      exit: (code: number) => process.exit(code),
+    };
+    installShutdownHandlers(this, {
+      on: (signal, listener) => proc.on(signal, listener),
+      exit: (code) => proc.exit(code),
+      log: (line) => console.error(line),
+    });
+  }
+
+  /** Tool calls started and not yet finished. */
+  get running(): number {
+    return this.inFlight.running;
+  }
+
+  /** The same calls, by tool, for the log when the drain bound is reached. */
+  get runningCalls(): readonly RunningCall[] {
+    return this.inFlight.calls;
+  }
+
+  /**
+   * Stop starting tool calls, refuse any submit not yet sent, and wait up to `ms`
+   * for the calls already running. A request already on the wire is not
+   * interrupted: cutting it off would leave its outcome unknown.
+   */
+  beginShutdown(ms: number): Promise<DrainOutcome> {
+    this.shuttingDown = true;
+    return this.inFlight.drain(ms);
+  }
+
+  /**
+   * Close the protocol connection, after what has been written has been accepted by
+   * the output. By now every drained call's response has been passed to the
+   * transport (see {@link OwedResponses}); this covers the output still holding it.
+   */
+  async close(): Promise<void> {
+    try {
+      await this.flushOutput?.();
+    } finally {
+      await this.server.close();
+    }
   }
 
   /**
@@ -6438,6 +6620,17 @@ export class TastytradeMCPServer {
    * handlers rather than by reaching past them.
    */
   async connect(transport: Transport): Promise<void> {
+    // Tell `owedResponses` when each message has been written. The SDK gives a
+    // handler no hook for "my result has been sent", and a drain must not close
+    // the connection before it has.
+    const send = transport.send.bind(transport);
+    transport.send = async (message, options) => {
+      try {
+        await send(message, options);
+      } finally {
+        this.owedResponses.sent(message);
+      }
+    };
     await this.server.connect(transport);
   }
 }
