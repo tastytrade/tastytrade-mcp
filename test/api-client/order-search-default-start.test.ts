@@ -1,12 +1,17 @@
 /**
+ * @jest-environment <rootDir>/test/non-utc-environment.mjs
+ *
  * API version 20261012 (live since 2026-10-12) requires `start-date` or
  * `start-at` on order searches. This server sends today's date as
  * Accept-Version, so it is on that version.
  *
  * Order searches that name no start get one DEFAULT_ORDER_SEARCH_DAYS back,
- * anchored on the end the caller gave, or on now when that end is later.
- * `start-at` is derived from `end-at` because the API ignores `end-at` once
+ * anchored on the earliest of the ends the caller gave and now. `start-at` is
+ * derived when there is an `end-at` because the API ignores `end-at` once
  * `start-date` is present.
+ *
+ * The file runs at UTC+05:30, so a time read in the process's own zone rather
+ * than as UTC gives a different start than the literals below.
  */
 
 import { describe, it, expect, jest, afterEach } from "@jest/globals";
@@ -157,19 +162,85 @@ describe("order search default start", () => {
     expect(params(seen[0])).toEqual({ "start-date": "2026-02-13" });
   });
 
-  it("accepts an end-at with an hh:mm offset, minute precision or a fraction", async () => {
+  it("runs in a zone that is not UTC, so a local-time reading would show", () => {
+    expect(new Date(NOW).getTimezoneOffset()).toBe(-330);
+  });
+
+  it.each([
+    ["2026-03-31T20:00:00-05:00", "2026-03-02T01:00:00.000Z"],
+    ["2026-03-31T20:00:00+0500", "2026-03-01T15:00:00.000Z"],
+    ["2026-03-31 20:00:00+05:30", "2026-03-01T14:30:00.000Z"],
+    ["2026-03-31T02:00:00+05:00", "2026-02-28T21:00:00.000Z"],
+    ["2026-03-31T20:00Z", "2026-03-01T20:00:00.000Z"],
+    ["2026-03-31T20:00:00.250Z", "2026-03-01T20:00:00.250Z"],
+    ["2026-03-31T20:00:00.25Z", "2026-03-01T20:00:00.250Z"],
+    ["2026-03-31T20:00:00.2509Z", "2026-03-01T20:00:00.250Z"],
+    ["2026-03-31t20:00:00z", "2026-03-01T20:00:00.000Z"],
+    ["2026-03-31T20:00:00", "2026-03-01T20:00:00.000Z"],
+    ["2026-03-31 20:00:00", "2026-03-01T20:00:00.000Z"],
+    ["2026-03-31 20:00", "2026-03-01T20:00:00.000Z"],
+    ["2026-03-31", "2026-03-01T00:00:00.000Z"],
+  ])(
+    "anchors start-at on end-at %j, reading no zone as UTC",
+    async (end, start) => {
+      jest.spyOn(Date, "now").mockReturnValue(LATER);
+      const { client, seen } = recordingClient();
+      await client.searchCustomerOrders("me", { "end-at": end });
+      expect(params(seen[0])).toEqual({ "end-at": end, "start-at": start });
+    },
+  );
+
+  it("anchors on end-at when two valid ends disagree and end-at is the earlier", async () => {
     jest.spyOn(Date, "now").mockReturnValue(LATER);
     const { client, seen } = recordingClient();
     await client.searchOrders(ACCOUNT, {
-      "end-at": "2026-03-31T20:00:00-05:00",
+      "end-date": "2026-03-31",
+      "end-at": "2026-01-31T20:00:00Z",
     });
-    await client.searchOrders(ACCOUNT, { "end-at": "2026-03-31T20:00Z" });
     await client.searchOrders(ACCOUNT, {
-      "end-at": "2026-03-31T20:00:00.250Z",
+      "end-date": "2026-03-10",
+      "end-at": "2026-03-10T20:00:00Z",
     });
-    expect(params(seen[0])["start-at"]).toBe("2026-03-02T01:00:00.000Z");
-    expect(params(seen[1])["start-at"]).toBe("2026-03-01T20:00:00.000Z");
-    expect(params(seen[2])["start-at"]).toBe("2026-03-01T20:00:00.250Z");
+    expect(params(seen[0])).toEqual({
+      "end-date": "2026-03-31",
+      "end-at": "2026-01-31T20:00:00Z",
+      "start-at": "2026-01-01T20:00:00.000Z",
+    });
+    // end-date runs to the end of its day, so an end-at that day is earlier.
+    expect(params(seen[1])).toEqual({
+      "end-date": "2026-03-10",
+      "end-at": "2026-03-10T20:00:00Z",
+      "start-at": "2026-02-08T20:00:00.000Z",
+    });
+  });
+
+  it("anchors on the end of end-date's day when end-date is the earlier end", async () => {
+    jest.spyOn(Date, "now").mockReturnValue(LATER);
+    const { client, seen } = recordingClient();
+    await client.searchCustomerOrders("me", {
+      "end-date": "2026-01-31",
+      "end-at": "2026-03-31T20:00:00Z",
+    });
+    // 30 days before 2026-02-01T00:00Z, so the start is inside end-date.
+    expect(params(seen[0])).toEqual({
+      "end-date": "2026-01-31",
+      "end-at": "2026-03-31T20:00:00Z",
+      "start-at": "2026-01-02T00:00:00.000Z",
+    });
+  });
+
+  it("anchors on now when it is earlier than both ends", async () => {
+    jest.spyOn(Date, "now").mockReturnValue(NOW);
+    const { client, seen } = recordingClient();
+    await client.searchOrders(ACCOUNT, {
+      "end-date": "2026-03-31",
+      "end-at": "2026-03-31T20:00:00Z",
+    });
+    expect(params(seen[0])).toEqual({
+      "end-date": "2026-03-31",
+      "end-at": "2026-03-31T20:00:00Z",
+      "start-at": "2026-02-13T12:00:00.000Z",
+    });
   });
 
   it("leaves a search that already names a start alone", async () => {
@@ -192,7 +263,7 @@ describe("order search default start", () => {
  * could fall after the caller's end, so the search would come back empty with
  * no sign anything was wrong; sent as given, the API refuses it instead.
  */
-describe("order search with an end that is not a strict date", () => {
+describe("order search with an end in a form the helper doesn't read", () => {
   const BAD_END_DATES = [
     "2025-01-31T00:00:00Z",
     " 2025-01-31",
@@ -205,13 +276,25 @@ describe("order search with an end that is not a strict date", () => {
     "+275760-09-13",
   ];
   const BAD_END_ATS = [
-    "2026-03-31 20:00:00",
-    "2026-03-31T20:00:00",
-    "2026-03-31",
-    "2026-03-31T20:00:00+0500",
+    "2026-03-31T20",
+    "2026-03-31T2000Z",
+    "2026-03-31T20:00:00+05",
+    "2026-03-31T20:00:00+05:0",
+    "2026-03-31T20:00:00.Z",
+    "2026-03-31T20:00:00 Z",
+    "2026-03-31T20:00:00GMT",
+    "2026-03-31Z",
+    "2026-03-31  20:00",
+    " 2026-03-31T20:00:00Z",
+    "2026-03-31T20:00:00Z\n",
+    "2026-02-30",
+    "2026-02-29T12:00:00Z",
     "2026-02-30T20:00:00Z",
     "2026-03-31T24:00:00Z",
+    "2026-03-31T20:60Z",
+    "2026-03-31T20:00:60Z",
     "2026-03-31T20:00:00+24:00",
+    "2026-03-31T20:00:00+05:60",
     "-271821-04-20T00:00:00Z",
     "+275761-01-01T00:00:00Z",
   ];
@@ -235,7 +318,7 @@ describe("order search with an end that is not a strict date", () => {
     const { client, seen } = recordingClient();
     await client.searchOrders(ACCOUNT, {
       "end-date": "2026-03-10",
-      "end-at": "2026-03-10 20:00:00",
+      "end-at": "2026-03-10T20:00:00+05",
     });
     await client.searchOrders(ACCOUNT, {
       "end-date": "03/10/2026",
@@ -243,7 +326,7 @@ describe("order search with an end that is not a strict date", () => {
     });
     expect(params(seen[0])).toEqual({
       "end-date": "2026-03-10",
-      "end-at": "2026-03-10 20:00:00",
+      "end-at": "2026-03-10T20:00:00+05",
     });
     expect(params(seen[1])).toEqual({
       "end-date": "03/10/2026",
@@ -253,13 +336,17 @@ describe("order search with an end that is not a strict date", () => {
 
   it("adds no start, and does not throw, for a non-string end", () => {
     jest.spyOn(Date, "now").mockReturnValue(NOW);
+    // Reading { toString: 1 } as a string throws, so a missing type check
+    // fails here rather than passing.
     const unprintable = { toString: 1 };
-    expect(withDefaultOrderSearchStart({ "end-date": 20250131 })).toEqual({
-      "end-date": 20250131,
-    });
-    expect(withDefaultOrderSearchStart({ "end-at": unprintable })).toEqual({
-      "end-at": unprintable,
-    });
+    for (const end of [20250131, unprintable]) {
+      expect(withDefaultOrderSearchStart({ "end-date": end })).toEqual({
+        "end-date": end,
+      });
+      expect(withDefaultOrderSearchStart({ "end-at": end })).toEqual({
+        "end-at": end,
+      });
+    }
   });
 
   it("adds no start when 30 days back would fall before year 0", async () => {

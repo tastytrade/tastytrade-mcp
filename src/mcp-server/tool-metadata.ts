@@ -2394,11 +2394,11 @@ export const TOOL_METADATA: Record<string, ToolMeta> = {
       account_number:
         "The tastytrade account number to search orders for (e.g. '5WX34382'). Required.",
       start_date:
-        "Lower bound on order date (inclusive), formatted YYYY-MM-DD. Coarser than start_at; use one or the other. If no start and no end_at is given, defaults to 30 days before end_date or today (UTC), whichever is earlier; pass an earlier date to reach older orders. No default is added when end_date isn't a valid YYYY-MM-DD or end_at isn't a valid ISO 8601 date-time ending in Z or ±hh:mm.",
+        "Lower bound on order date (inclusive), formatted YYYY-MM-DD. Coarser than start_at; use one or the other. If no start and no end_at is given, defaults to 30 days before end_date or today (UTC), whichever is earlier; pass an earlier date to reach older orders. A default start never falls after either end. No default is added when end_date isn't a real YYYY-MM-DD day, end_at isn't in a form listed under start_at, or the start would fall before year 0.",
       end_date:
         "Upper bound on order date (inclusive), formatted YYYY-MM-DD. Coarser than end_at.",
       start_at:
-        "Lower bound on order time (inclusive) as a full ISO 8601 date-time (e.g. '2026-04-09T13:30:00Z'). Higher precision than start_date. If no start is given but end_at is, defaults to 30 days before end_at or now, whichever is earlier (not when an end is malformed; see start_date).",
+        "Lower bound on order time (inclusive) as a full ISO 8601 date-time (e.g. '2026-04-09T13:30:00Z'). Higher precision than start_date. If no start is given but end_at is, defaults to 30 days before the earliest of end_at, the end of end_date's day (UTC) and now, so it never falls after either end. For that default, end_at must be YYYY-MM-DD, or YYYY-MM-DD then T or a space and hh:mm[:ss[.fraction]], optionally ending in Z, ±hh:mm or ±hhmm (no zone means UTC); see start_date for when no default is added.",
       end_at:
         "Upper bound on order time (inclusive) as a full ISO 8601 date-time. Higher precision than end_date.",
       status:
@@ -2640,10 +2640,10 @@ export const TOOL_METADATA: Record<string, ToolMeta> = {
       account_number:
         "The tastytrade account number to search orders for. Required.",
       start_date:
-        "Lower bound on order date (inclusive), YYYY-MM-DD. If no start and no end_at is given, defaults to 30 days before end_date or today (UTC), whichever is earlier; pass an earlier date to reach older orders. No default is added when end_date isn't a valid YYYY-MM-DD or end_at isn't a valid ISO 8601 date-time ending in Z or ±hh:mm.",
+        "Lower bound on order date (inclusive), YYYY-MM-DD. If no start and no end_at is given, defaults to 30 days before end_date or today (UTC), whichever is earlier; pass an earlier date to reach older orders. A default start never falls after either end. No default is added when end_date isn't a real YYYY-MM-DD day, end_at isn't in a form listed under start_at, or the start would fall before year 0.",
       end_date: "Upper bound on order date (inclusive), YYYY-MM-DD.",
       start_at:
-        "Lower bound on order time (inclusive), ISO 8601 date-time. If no start is given but end_at is, defaults to 30 days before end_at or now, whichever is earlier (not when an end is malformed; see start_date).",
+        "Lower bound on order time (inclusive), ISO 8601 date-time. If no start is given but end_at is, defaults to 30 days before the earliest of end_at, the end of end_date's day (UTC) and now, so it never falls after either end. For that default, end_at must be YYYY-MM-DD, or YYYY-MM-DD then T or a space and hh:mm[:ss[.fraction]], optionally ending in Z, ±hh:mm or ±hhmm (no zone means UTC); see start_date for when no default is added.",
       end_at: "Upper bound on order time (inclusive), ISO 8601 date-time.",
       status:
         "Filter to one or more statuses; sent as repeated status[]= params. Searches cover a date window (see start_date), so a working GTC order not updated within it is missed.",
@@ -3901,11 +3901,11 @@ export const TOOL_METADATA: Record<string, ToolMeta> = {
       account_numbers:
         "Optional array of tastytrade account numbers (e.g. ['5WX34382']) to restrict the search to specific accounts owned by the customer. Sent as repeated account-numbers[]= query params. Omit to search all of the customer's accounts.",
       start_date:
-        "Inclusive lower bound on order date as a calendar day (YYYY-MM-DD). Use start_at instead when instant-level precision is needed. If no start and no end_at is given, defaults to 30 days before end_date or today (UTC), whichever is earlier; pass an earlier date to reach older orders. No default is added when end_date isn't a valid YYYY-MM-DD or end_at isn't a valid ISO 8601 date-time ending in Z or ±hh:mm.",
+        "Inclusive lower bound on order date as a calendar day (YYYY-MM-DD). Use start_at instead when instant-level precision is needed. If no start and no end_at is given, defaults to 30 days before end_date or today (UTC), whichever is earlier; pass an earlier date to reach older orders. A default start never falls after either end. No default is added when end_date isn't a real YYYY-MM-DD day, end_at isn't in a form listed under start_at, or the start would fall before year 0.",
       end_date:
         "Inclusive upper bound on order date as a calendar day (YYYY-MM-DD).",
       start_at:
-        "Inclusive lower bound on order time as an ISO 8601 date-time instant (e.g. 2026-04-09T13:30:00Z). Higher precision alternative to start_date. If no start is given but end_at is, defaults to 30 days before end_at or now, whichever is earlier (not when an end is malformed; see start_date).",
+        "Inclusive lower bound on order time as an ISO 8601 date-time instant (e.g. 2026-04-09T13:30:00Z). Higher precision alternative to start_date. If no start is given but end_at is, defaults to 30 days before the earliest of end_at, the end of end_date's day (UTC) and now, so it never falls after either end. For that default, end_at must be YYYY-MM-DD, or YYYY-MM-DD then T or a space and hh:mm[:ss[.fraction]], optionally ending in Z, ±hh:mm or ±hhmm (no zone means UTC); see start_date for when no default is added.",
       end_at:
         "Inclusive upper bound on order time as an ISO 8601 date-time instant.",
       status:

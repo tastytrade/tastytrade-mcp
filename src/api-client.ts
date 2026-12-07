@@ -670,26 +670,42 @@ function calendarDayMs(value: unknown): number {
     : NaN;
 }
 
-const ZONED_TIME =
-  /^T([01]\d|2[0-3]):[0-5]\d(:[0-5]\d(\.\d+)?)?(Z|[+-]([01]\d|2[0-3]):[0-5]\d)$/;
+const END_AT =
+  /^(\d{4}-\d{2}-\d{2})(?:[T ]([01]\d|2[0-3]):([0-5]\d)(?::([0-5]\d)(?:\.(\d+))?)?(?:Z|([+-])([01]\d|2[0-3]):?([0-5]\d))?)?$/i;
 
-/** Epoch ms of an ISO 8601 date-time with a Z or ±hh:mm zone, else NaN. */
-function zonedInstantMs(value: unknown): number {
+/**
+ * Epoch ms of a real day written YYYY-MM-DD, alone or followed by T or a space
+ * and a real hh:mm[:ss[.fraction]] with an optional Z, ±hh:mm or ±hhmm zone
+ * (T and Z in either case), else NaN. With no zone it is read as UTC, never in
+ * the server's own time zone.
+ */
+function endAtMs(value: unknown): number {
   if (typeof value !== "string") return NaN;
-  if (Number.isNaN(calendarDayMs(value.slice(0, 10)))) return NaN;
-  return ZONED_TIME.test(value.slice(10)) ? Date.parse(value) : NaN;
+  const parts = END_AT.exec(value);
+  if (!parts) return NaN;
+  const [, day, h = "0", m = "0", s = "0", fraction = "", sign, zh, zm] = parts;
+  // The zone in minutes east of UTC; none means UTC.
+  const zone = sign
+    ? (sign === "-" ? -1 : 1) * (Number(zh) * 60 + Number(zm))
+    : 0;
+  const seconds = (Number(h) * 60 + Number(m) - zone) * 60 + Number(s);
+  // Digits past milliseconds are cut, so the instant never moves later.
+  const ms = Number(fraction.slice(0, 3).padEnd(3, "0"));
+  return calendarDayMs(day) + seconds * 1000 + ms;
 }
 
 /**
  * Order-search params with a default start added, unless they already carry a
  * non-blank `start-date` or `start-at`. A null, empty or blank start or end is
  * dropped rather than sent. The start is DEFAULT_ORDER_SEARCH_DAYS before the
- * earlier of now and the end the caller gave: `start-at` from `end-at` (the
- * API ignores `end-at` once `start-date` is present), else `start-date` from
- * `end-date`, else from today (UTC). An end that is not a YYYY-MM-DD
- * `end-date` or a zoned ISO 8601 `end-at` gets no default: a start guessed
- * from today could fall after the caller's end and silently return nothing,
- * while the request as given gets the API's own refusal.
+ * earliest of now and the ends the caller gave: `start-at` when there is an
+ * `end-at` (the API ignores `end-at` once `start-date` is present), bounded by
+ * the end of `end-date`'s day (UTC) as well when both are given, else
+ * `start-date` from `end-date`, else from today (UTC). An `end-date` that is
+ * not a real YYYY-MM-DD day, or an `end-at` in a form `endAtMs` doesn't read,
+ * gets no default: a start guessed from today could fall after the caller's
+ * end and silently return nothing, while the request as given gets the API's
+ * own refusal.
  */
 export function withDefaultOrderSearchStart(
   params?: Record<string, unknown>,
@@ -704,13 +720,17 @@ export function withDefaultOrderSearchStart(
     if (!given(key)) delete out[key];
   }
   if (given("start-date") || given("start-at")) return out;
-  const endAt = given("end-at") ? zonedInstantMs(out["end-at"]) : undefined;
+  const endAt = given("end-at") ? endAtMs(out["end-at"]) : undefined;
   const endDate = given("end-date")
     ? calendarDayMs(out["end-date"])
     : undefined;
   if (Number.isNaN(endAt) || Number.isNaN(endDate)) return out;
   const now = Date.now();
-  const anchor = Math.min(endAt ?? endDate ?? now, now);
+  let anchor = Math.min(endAt ?? now, now);
+  if (endDate !== undefined) {
+    // Next to an end-at, end-date counts to the end of its day (UTC).
+    anchor = Math.min(anchor, endAt === undefined ? endDate : endDate + DAY_MS);
+  }
   const start = new Date(anchor - DEFAULT_ORDER_SEARCH_DAYS * DAY_MS);
   // A start before year 0 would need a signed six-digit year; send as given.
   if (start.getUTCFullYear() < 0) return out;
