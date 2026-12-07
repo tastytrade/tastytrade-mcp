@@ -18,8 +18,18 @@
  * Everything runs offline; only the HTTP boundary is a route table.
  */
 
-import { describe, it, expect, beforeEach, afterEach } from "@jest/globals";
+import {
+  describe,
+  it,
+  expect,
+  beforeEach,
+  afterEach,
+  jest,
+} from "@jest/globals";
 import type { AxiosRequestConfig, AxiosResponse } from "axios";
+import { PassThrough } from "node:stream";
+import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { TastytradeMCPServer } from "../../src/mcp-server/index.js";
 import {
   createHarness,
   callOk,
@@ -37,6 +47,7 @@ import {
   MCP_ORDER_SOURCE,
   MAX_ARGUMENT_DEPTH,
   MAX_ECHOED_ARGUMENT_CHARS,
+  forbiddenArgumentKey,
   snakeToKebabParams,
   buildOrderBody,
   buildComplexOrderBody,
@@ -153,6 +164,17 @@ function expectNoPrototypePollution(): void {
  */
 function hostile(json: string): Record<string, unknown> {
   return JSON.parse(json);
+}
+
+/**
+ * The exact location sentence the refusal carries. Matching the whole phrase,
+ * including the "at " before and the full stop and space after, is what keeps
+ * `constructor` from matching `legs[0].constructor` or `constructor.prototype`,
+ * and keeps any key from matching the generic "__proto__, constructor or
+ * prototype" list that every refusal message repeats.
+ */
+function forbiddenKeyAt(path: string): string {
+  return `forbidden key at ${path}. `;
 }
 
 /** `levels` objects nested one inside the next, deepest holding a scalar. */
@@ -293,6 +315,87 @@ async function dryRun(args: Record<string, unknown>): Promise<string | null> {
   return res.confirmation_token;
 }
 
+/**
+ * A server on a real stdio transport over in-memory streams, started through
+ * `run()`, the production entry point, or through `connect()`. Records the
+ * path of every upstream request.
+ */
+async function serveOverStdio(entry: "run" | "connect"): Promise<{
+  stdin: PassThrough;
+  stdout: PassThrough;
+  upstream: string[];
+}> {
+  const upstream: string[] = [];
+  const server = new TastytradeMCPServer(
+    { apiUrl: "https://api.cert.tastyworks.com" },
+    {
+      adapter: async (config: AxiosRequestConfig) => {
+        upstream.push(String(config.url));
+        return {
+          data: { data: { items: [] } },
+          status: 200,
+          statusText: "200",
+          headers: {},
+          config,
+        } as AxiosResponse;
+      },
+      tokenProvider: () => "test-access-token",
+    },
+  );
+  const stdin = new PassThrough();
+  const stdout = new PassThrough();
+  if (entry === "connect") {
+    await server.connect(new StdioServerTransport(stdin, stdout));
+    return { stdin, stdout, upstream };
+  }
+  // run() builds its transport on process.stdin and process.stdout, so those
+  // are swapped for the streams only while it does.
+  const saved = {
+    stdin: Object.getOwnPropertyDescriptor(process, "stdin")!,
+    stdout: Object.getOwnPropertyDescriptor(process, "stdout")!,
+  };
+  const banner = jest.spyOn(console, "error").mockImplementation(() => {});
+  let started: Promise<void>;
+  Object.defineProperty(process, "stdin", {
+    configurable: true,
+    get: () => stdin,
+  });
+  Object.defineProperty(process, "stdout", {
+    configurable: true,
+    get: () => stdout,
+  });
+  try {
+    started = server.run();
+  } finally {
+    Object.defineProperty(process, "stdin", saved.stdin);
+    Object.defineProperty(process, "stdout", saved.stdout);
+  }
+  await started;
+  banner.mockRestore();
+  return { stdin, stdout, upstream };
+}
+
+/** Resolves with the first `count` JSON-RPC messages written to `stream`. */
+function readMessages(stream: PassThrough, count: number): Promise<any[]> {
+  return new Promise((resolve) => {
+    let text = "";
+    const onData = (chunk: Buffer) => {
+      text += chunk.toString();
+      const lines = text.split("\n").filter((line) => line !== "");
+      if (lines.length >= count) {
+        stream.off("data", onData);
+        resolve(lines.slice(0, count).map((line) => JSON.parse(line)));
+      }
+    };
+    stream.on("data", onData);
+  });
+}
+
+/** One `tools/call` request as a line of stdio input. */
+function callLine(id: number, name: string, argsJson: string): string {
+  return `{"jsonrpc":"2.0","id":${id},"method":"tools/call","params":{"name":"${name}","arguments":${argsJson}}}\n`;
+}
+
 // ===========================================================================
 // 1. Prototype pollution through the translation seam
 // ===========================================================================
@@ -398,7 +501,7 @@ describe("prototype pollution through the translation seam", () => {
     expectNoPrototypePollution();
   });
 
-  it("carries no hostile key onto the wire for a dry-run order, and pollutes nothing", async () => {
+  it("refuses a dry-run order carrying prototype keys at the top level and in a leg, and pollutes nothing", async () => {
     const res = await attempt(
       "tastytrade_dry_run_order",
       hostile(`{
@@ -414,29 +517,13 @@ describe("prototype pollution through the translation seam", () => {
         }]
       }`),
     );
-    expect(res.isError).toBe(false);
-
-    const body = h.lastRequest()!.body as Record<string, unknown>;
-    expect(body).toEqual({
-      "time-in-force": "Day",
-      "order-type": "Limit",
-      source: MCP_ORDER_SOURCE,
-      "automated-source": false,
-      price: "1.00",
-      "price-effect": "Debit",
-      legs: [
-        {
-          "instrument-type": "Equity",
-          symbol: "AAPL",
-          action: "Buy to Open",
-          quantity: 1,
-        },
-      ],
-    });
+    expect(res.protocolRejected).toBe(false);
+    expect((res.payload as ToolError).code).toBe("validation");
+    expect(h.requests).toHaveLength(0);
     expectNoPrototypePollution();
   });
 
-  it("does not let a __proto__ payload SUPPLY a leg field it omitted", async () => {
+  it("refuses a leg whose `__proto__` payload would supply a field it omitted", async () => {
     // The sharp version of the attack: rather than adding a key, hide the real
     // value on the prototype so a reader that walks the prototype chain sees a
     // quantity the agent's own visible arguments never mention.
@@ -452,89 +539,277 @@ describe("prototype pollution through the translation seam", () => {
         }]
       }`),
     );
-    expect(res.isError).toBe(false);
-
-    const legs = (h.lastRequest()!.body as any).legs;
-    // Absent, not 9999: an own `__proto__` property is inert on a plain object.
-    expect(legs[0]).toEqual({
-      "instrument-type": "Equity",
-      symbol: "AAPL",
-      action: "Buy to Open",
-      quantity: undefined,
-    });
-    expect(Object.hasOwn(legs[0], "quantity")).toBe(false);
+    expect(res.protocolRejected).toBe(false);
+    expect((res.payload as ToolError).code).toBe("validation");
+    expect((res.payload as ToolError).message).toContain(
+      forbiddenKeyAt("legs[0].__proto__"),
+    );
+    expect(h.requests).toHaveLength(0);
     expectNoPrototypePollution();
   });
 
-  it("does not let a top-level __proto__ inject a query parameter", async () => {
+  it("refuses a top-level __proto__ key instead of dropping it", async () => {
     const res = await attempt(
       "tastytrade_search_orders",
       hostile(
         `{"account_number":"${ACCT}","__proto__":{"per_page":2000,"page_offset":7},"underlying_symbol":"AAPL"}`,
       ),
     );
-    expect(res.isError).toBe(false);
-    expect(h.lastRequest()!.params).toEqual({ "underlying-symbol": "AAPL" });
+    expect(res.protocolRejected).toBe(false);
+    expect(res.isError).toBe(true);
+    expect((res.payload as ToolError).code).toBe("validation");
+    expect((res.payload as ToolError).retryable).toBe(false);
+    expect((res.payload as ToolError).message).toContain(
+      forbiddenKeyAt("__proto__"),
+    );
+    expect(h.requests).toHaveLength(0);
     expectNoPrototypePollution();
   });
 
-  it("does not let a __proto__ payload forge a watchlist entry's instrument type", async () => {
+  it.each(["run", "connect"] as const)(
+    "refuses a top-level __proto__ key read off a stdio line, through %s()",
+    async (entry) => {
+      const { stdin, stdout, upstream } = await serveOverStdio(entry);
+      const replies = readMessages(stdout, 1);
+      stdin.write(
+        callLine(
+          7,
+          "tastytrade_search_orders",
+          `{"account_number":"${ACCT}","__proto__":{"per_page":2000},"underlying_symbol":"AAPL"}`,
+        ),
+      );
+      const [reply] = await replies;
+      expect(reply.id).toBe(7);
+      expect(reply.result.isError).toBe(true);
+      const payload = JSON.parse(reply.result.content[0].text) as ToolError;
+      expect(payload.code).toBe("validation");
+      expect(payload.retryable).toBe(false);
+      expect(payload.message).toContain(forbiddenKeyAt("__proto__"));
+      expect(upstream).toEqual([]);
+      expect(process.stdin).not.toBe(stdin);
+      stdin.end();
+    },
+  );
+
+  it("refuses a top-level __proto__ key whose value nests too deep to check", async () => {
+    const { stdin, stdout, upstream } = await serveOverStdio("connect");
+    const replies = readMessages(stdout, 1);
+    const deep = `${"[".repeat(40)}${"]".repeat(40)}`;
+    stdin.write(
+      callLine(
+        9,
+        "tastytrade_search_orders",
+        `{"account_number":"${ACCT}","__proto__":${deep},"underlying_symbol":"AAPL"}`,
+      ),
+    );
+    const [reply] = await replies;
+    expect(reply.result.isError).toBe(true);
+    const payload = JSON.parse(reply.result.content[0].text) as ToolError;
+    expect(payload.code).toBe("validation");
+    expect(payload.message).toContain(
+      `nest more than ${MAX_ARGUMENT_DEPTH} levels deep`,
+    );
+    expect(upstream).toEqual([]);
+    stdin.end();
+  });
+
+  it("refuses the hostile call and serves the clean one when both use the same id", async () => {
+    const { stdin, stdout, upstream } = await serveOverStdio("connect");
+    const replies = readMessages(stdout, 2);
+    stdin.write(
+      callLine(1, "tastytrade_get_accounts", "{}") +
+        callLine(
+          1,
+          "tastytrade_search_orders",
+          `{"account_number":"${ACCT}","__proto__":{"per_page":2000},"underlying_symbol":"AAPL"}`,
+        ),
+    );
+    const refused = (await replies).filter((r) => r.result?.isError === true);
+    expect(refused).toHaveLength(1);
+    const payload = JSON.parse(refused[0].result.content[0].text) as ToolError;
+    expect(payload.code).toBe("validation");
+    expect(payload.message).toContain('"tastytrade_search_orders"');
+    expect(payload.message).toContain(forbiddenKeyAt("__proto__"));
+    expect(upstream).toEqual(["/customers/me/accounts"]);
+    stdin.end();
+  });
+
+  it("refuses a watchlist entry carrying a `__proto__` payload", async () => {
     const res = await attempt(
       "tastytrade_create_watchlist",
       hostile(
         `{"name":"wl","symbols":[{"symbol":"AAPL","__proto__":{"instrument_type":"Evil"}}]}`,
       ),
     );
-    expect(res.isError).toBe(false);
-    expect(h.lastRequest()!.body).toEqual({
-      name: "wl",
-      "watchlist-entries": [{ symbol: "AAPL", "instrument-type": "Equity" }],
-    });
+    expect(res.protocolRejected).toBe(false);
+    expect((res.payload as ToolError).code).toBe("validation");
+    expect((res.payload as ToolError).message).toContain(
+      forbiddenKeyAt("symbols[0].__proto__"),
+    );
+    expect(h.requests).toHaveLength(0);
     expectNoPrototypePollution();
   });
 
-  /**
-   * Zod 3 rejected an own constructor property during schema validation.
-   * Preserve that boundary explicitly with Zod 4: no dispatch or upstream I/O.
-   */
-  it("rejects a top-level constructor key at the protocol boundary", async () => {
+  // This `constructor` value passes the SDK's argument validation, so the
+  // refusal has to be the server's.
+  it.each([
+    ["constructor", { constructor: { prototype: { isPrototypeOf: 1 } } }],
+    ["prototype", { prototype: { x: 1 } }],
+  ])(
+    "refuses a top-level `%s` key with `validation`, before any request",
+    async (key, extra) => {
+      const res = await attempt("tastytrade_dry_run_order", {
+        ...GOOD_ORDER,
+        ...hostile(JSON.stringify(extra)),
+      });
+      expect(res.protocolRejected).toBe(false);
+      expect((res.payload as ToolError).code).toBe("validation");
+      expect((res.payload as ToolError).retryable).toBe(false);
+      expect((res.payload as ToolError).message).toContain(forbiddenKeyAt(key));
+      expect(h.requests).toHaveLength(0);
+      // Still callable afterwards: the refusal is per-request, not fatal.
+      expect((await attempt("tastytrade_get_accounts", {})).isError).toBe(
+        false,
+      );
+      expectNoPrototypePollution();
+    },
+  );
+
+  // Under zod 3 the SDK's own parse rejected this value with a -32602 protocol
+  // error. It now reaches the server, which refuses it like any other
+  // forbidden key.
+  it("refuses `constructor: {x:1}` with `validation`, not a protocol error, before any request", async () => {
     const res = await attempt(
       "tastytrade_dry_run_order",
       hostile(
         `{"account_number":"${ACCT}","order_type":"Limit","time_in_force":"Day","constructor":{"x":1},"legs":[]}`,
       ),
     );
-    expect(res.protocolRejected).toBe(true);
+    expect(res.protocolRejected).toBe(false);
+    expect(res.isError).toBe(true);
+    expect((res.payload as ToolError).code).toBe("validation");
+    expect((res.payload as ToolError).retryable).toBe(false);
+    expect((res.payload as ToolError).message).toContain(
+      forbiddenKeyAt("constructor"),
+    );
     expect(h.requests).toHaveLength(0);
-    // Still callable afterwards: the rejection is per-request, not fatal.
-    expect((await attempt("tastytrade_get_accounts", {})).isError).toBe(false);
     expectNoPrototypePollution();
   });
 
-  it("drops a `constructor` or `prototype` key nested inside a leg, which the SDK does let through", async () => {
-    const res = await attempt(
+  it.each([
+    [
+      "legs[0].constructor",
       "tastytrade_dry_run_order",
-      hostile(`{
-        "account_number": "${ACCT}",
-        "order_type": "Limit", "time_in_force": "Day",
-        "legs": [{
-          "instrument_type": "Equity", "symbol": "AAPL",
-          "action": "Buy to Open", "quantity": 1,
-          "constructor": { "x": 1 }, "prototype": { "y": 2 }
-        }]
-      }`),
+      {
+        ...GOOD_ORDER,
+        legs: [
+          { ...GOOD_ORDER.legs[0], ...hostile('{"constructor":{"x":1}}') },
+        ],
+      },
+    ],
+    [
+      "legs[0].prototype",
+      "tastytrade_dry_run_order",
+      {
+        ...GOOD_ORDER,
+        legs: [{ ...GOOD_ORDER.legs[0], ...hostile('{"prototype":{"y":2}}') }],
+      },
+    ],
+    [
+      "price.__proto__",
+      "tastytrade_dry_run_order",
+      { ...GOOD_ORDER, price: hostile('{"__proto__":{"x":1}}') },
+    ],
+    [
+      "orders[0].legs[0].constructor",
+      "tastytrade_dry_run_complex_order",
+      {
+        account_number: ACCT,
+        type: "OCO",
+        orders: [
+          {
+            order_type: "Limit",
+            time_in_force: "Day",
+            price: "1.00",
+            price_effect: "Debit",
+            legs: [
+              {
+                ...GOOD_ORDER.legs[0],
+                ...hostile('{"constructor":{"x":1}}'),
+              },
+            ],
+          },
+        ],
+      },
+    ],
+  ])("refuses a `%s` key nested in the arguments", async (path, tool, args) => {
+    const res = await attempt(tool, args);
+    expect(res.protocolRejected).toBe(false);
+    expect((res.payload as ToolError).code).toBe("validation");
+    expect((res.payload as ToolError).message).toContain(forbiddenKeyAt(path));
+    expect(h.requests).toHaveLength(0);
+    expectNoPrototypePollution();
+  });
+
+  it("finds a forbidden key by path, and does not mistake a value for a key", () => {
+    expect(forbiddenArgumentKey(hostile('{"a":1,"__proto__":{}}'))).toBe(
+      "__proto__",
+    );
+    expect(forbiddenArgumentKey(GOOD_ORDER)).toBeUndefined();
+    expect(
+      forbiddenArgumentKey({ legs: [{ symbol: "constructor" }] }),
+    ).toBeUndefined();
+  });
+
+  // A caller key holding `.` or `[` is quoted, so it cannot pass for a path.
+  it.each([
+    ['{"a":{"b":{"__proto__":1}}}', "a.b.__proto__"],
+    ['{"a.b":{"__proto__":1}}', '["a.b"].__proto__'],
+    ['{"legs":[{"constructor":1}]}', "legs[0].constructor"],
+    ['{"legs[0]":{"constructor":1}}', '["legs[0]"].constructor'],
+    ['{"0":{"prototype":1}}', '["0"].prototype'],
+    ['[{"prototype":1}]', "[0].prototype"],
+    ['{"":{"prototype":1}}', '[""].prototype'],
+    ['{"a\\"]":{"prototype":1}}', '["a\\"]"].prototype'],
+  ])("reports the key in %s at %s", (json, path) => {
+    expect(forbiddenArgumentKey(hostile(json))).toBe(path);
+  });
+
+  it("escapes control and non-ASCII characters in an echoed key", () => {
+    const path = forbiddenArgumentKey(
+      hostile('{"x\\ny\\u202e\\u0000":{"prototype":1}}'),
+    );
+    expect(path).toBe('["x\\ny\\u202e\\u0000"].prototype');
+    expect(path).toMatch(/^[\x20-\x7e]*$/);
+  });
+
+  it("cuts a long key, and keeps the forbidden key in view on a long path", () => {
+    expect(
+      forbiddenArgumentKey({ ["k".repeat(500)]: hostile('{"__proto__":1}') }),
+    ).toBe(`["${"k".repeat(32)}"…].__proto__`);
+
+    const x = "x".repeat(20);
+    let deep: unknown = hostile('{"constructor":1}');
+    for (let i = 0; i < 20; i++) deep = { [`key_${i}_${x}`]: deep };
+    const path = forbiddenArgumentKey(deep)!;
+    expect(path).toBe(`….key_2_${x}.key_1_${x}.key_0_${x}.constructor`);
+    expect(path.length).toBeLessThanOrEqual(MAX_ECHOED_ARGUMENT_CHARS);
+  });
+
+  it("quotes and escapes a caller key in the refusal message", async () => {
+    const res = await attempt(
+      "tastytrade_create_watchlist",
+      hostile(
+        `{"name":"wl","symbols":[{"symbol":"AAPL","a.b\\n":{"__proto__":{}}}]}`,
+      ),
     );
     expect(res.protocolRejected).toBe(false);
-    expect(res.isError).toBe(false);
-    // This is the case that matters: the key DID reach the dispatcher, and the
-    // whitelist builder still refused to copy it.
-    expect((h.lastRequest()!.body as any).legs[0]).toEqual({
-      "instrument-type": "Equity",
-      symbol: "AAPL",
-      action: "Buy to Open",
-      quantity: 1,
-    });
-    expectNoPrototypePollution();
+    expect((res.payload as ToolError).code).toBe("validation");
+    expect((res.payload as ToolError).message).toContain(
+      forbiddenKeyAt('symbols[0]["a.b\\n"].__proto__'),
+    );
+    expect((res.payload as ToolError).message).not.toMatch(/[\r\n]/);
+    expect(h.requests).toHaveLength(0);
   });
 });
 

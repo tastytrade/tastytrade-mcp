@@ -621,6 +621,24 @@ export function classifyApiHost(host: string): HostClassification {
   }
 }
 
+// Hosts tastytrade writes into a refresh token's `iss` claim. Production tokens
+// carry https://api.tastytrade.com, a public CNAME of the production edge.
+const ISSUER_HOSTS: Readonly<Record<string, "production" | "sandbox">> =
+  Object.freeze({
+    "api.tastytrade.com": "production",
+    "api.tastyworks.com": "production",
+    "api.sandbox.tastyworks.com": "sandbox",
+    "api.cert.tastyworks.com": "sandbox",
+    "api.sandbox.tastytrade.com": "sandbox",
+  });
+
+function classifyIssuerHost(host: string): ApiEnvironment {
+  const h = normaliseHostname(host);
+  return Object.hasOwn(ISSUER_HOSTS, h)
+    ? ISSUER_HOSTS[h]
+    : classifyApiHost(host).environment;
+}
+
 export interface EndpointState {
   check: CheckResult;
   /** The resolved base URL, exactly as the server would use it. */
@@ -1366,25 +1384,29 @@ export function inspectRefreshTokenClaims(
     ) {
       details.push("`iss` host matches TASTYTRADE_API_URL.");
     } else {
-      const issClass = classifyApiHost(issHost);
+      const issEnv = classifyIssuerHost(issHost);
       const apiClass =
         endpoint.classification ?? classifyApiHost(endpoint.target.host);
       // Both halves of this sentence are operator-supplied — one from
       // TASTYTRADE_API_URL, one from a claim inside their own refresh token —
       // so both are bounded before they are quoted, exactly as check 2 bounds
       // the host it prints.
-      const shownIss = clipHostForMessage(issHost);
+      const shownIss = clipHostForMessage(normaliseHostname(issHost));
       const shownApi = clipHostForMessage(endpoint.target.host);
       const bothKnown =
-        (issClass.environment === "production" ||
-          issClass.environment === "sandbox") &&
+        (issEnv === "production" || issEnv === "sandbox") &&
         (apiClass.environment === "production" ||
           apiClass.environment === "sandbox");
-      if (bothKnown && issClass.environment !== apiClass.environment) {
+      if (bothKnown && issEnv === apiClass.environment) {
+        details.push(
+          `\`iss\` host ${shownIss} is tastytrade's ${issEnv} issuer, ` +
+            `which matches the ${issEnv} endpoint.`,
+        );
+      } else if (bothKnown) {
         problems.push({
           status: "fail",
           message:
-            `The token was issued by ${shownIss} (${issClass.environment}) but ` +
+            `The token was issued by ${shownIss} (${issEnv}) but ` +
             `TASTYTRADE_API_URL points at ${shownApi} (${apiClass.environment}). ` +
             "Sandbox credentials never work against production, or the reverse.",
         });
