@@ -454,24 +454,30 @@ describe("isSecretKey", () => {
 });
 
 /**
- * Cheapest observed cost of `fn`, sampled until a wall-clock budget is spent.
+ * Cheapest CPU cost of `fn`, in milliseconds, over up to `maxRuns` runs.
  *
- * The minimum rather than the mean because the quantity of interest is the work
- * the function does, and every source of noise on a shared CI box only ever adds
- * time. The budget makes the sampling self-limiting in BOTH directions: a linear
- * implementation is cheap enough to sample seven times, and a quadratic one
- * blows the budget on its first sample and is measured once, so a regression
- * fails in one pass rather than seven.
+ * CPU time rather than wall time: a loaded host steals wall-clock time from the
+ * process without the process doing any more work, which is what made the old
+ * wall-clock ratio fail at 199 and 477 against a limit of 48. Sampling stops
+ * at the first run inside `budgetMs`, because noise only ever adds time and one
+ * clean run proves the work fits. A run beyond `giveUpMs` is not noise, so it
+ * stops there too and a quadratic implementation is measured once, not five
+ * times.
  */
-function cheapestMs(fn: () => void, budgetMs = 400, maxRuns = 7): number {
+function cheapestCpuMs(
+  fn: () => void,
+  budgetMs: number,
+  giveUpMs: number,
+  maxRuns = 5,
+): number {
   let best = Number.POSITIVE_INFINITY;
-  const startedAt = Date.now();
   for (let run = 0; run < maxRuns; run++) {
-    const t0 = process.hrtime.bigint();
+    const before = process.cpuUsage();
     fn();
-    const elapsed = Number(process.hrtime.bigint() - t0) / 1e6;
+    const used = process.cpuUsage(before);
+    const elapsed = (used.user + used.system) / 1e3;
     if (elapsed < best) best = elapsed;
-    if (Date.now() - startedAt > budgetMs) break;
+    if (best <= budgetMs || elapsed > giveUpMs) break;
   }
   return best;
 }
@@ -488,58 +494,36 @@ function cheapestMs(fn: () => void, budgetMs = 400, maxRuns = 7): number {
 // timer fires — including the confirmation-token TTL, which keeps burning while
 // nothing can consume it.
 //
-// Two assertions, because either alone is weak: the absolute budget catches the
-// regression, and the ratio pins the SHAPE, so a rewrite that is merely faster while
-// still superlinear does not pass.
+// The budget is on CPU time, not wall time, so host load does not move it. A linear
+// scan costs ~2 ms at 100,000 characters, 250x under the 500 ms budget, while the
+// quadratic implementation this replaced took ~4.8 s there, ten times over it.
+// A larger input is deliberately not used: at 1,000,000 characters the same linear
+// scan measured anywhere from 20 ms to 9 s of CPU on a saturated host, because
+// allocation and garbage collection of that size are what load disturbs, so the
+// bound would only have been tight on an idle machine. The cost of that choice is
+// that a quadratic scan about 100x cheaper per step than the old one would pass.
 describe("normalizeKeyName is linear in key length", () => {
-  it("classifies a 200,000-character uppercase key inside a 1s budget", () => {
-    // Three orders of magnitude above the real cost (~7 ms), so a loaded CI
-    // box cannot trip it while a quadratic scan cannot possibly meet it.
-    const startedAt = Date.now();
-    isSecretKey("A".repeat(200_000));
-    expect(Date.now() - startedAt).toBeLessThan(1_000);
-  }, 120_000);
+  const LENGTH = 100_000;
+  const BUDGET_MS = 500;
 
-  // A ratio is only as stable as the noisier of its two samples, and at 100,000
-  // characters the whole call costs ~2 ms — small enough that one scheduling
-  // hiccup on a shared runner doubles it. Doubling the length predicts ~2 and
-  // measures 1.9-2.3 unloaded, so a bound of 3.0 left barely 1.3x of headroom
-  // and went red at 3.62 on CI.
-  //
-  // Two changes make the same claim without that fragility. Span 16x instead of
-  // 2x, so linear predicts ~16 while the quadratic implementation this replaced
-  // predicts ~256 and the bound can sit far from both. And note which direction
-  // noise pushes: the numerator is now tens of milliseconds, while the
-  // denominator is still the same ~2 ms sample as before. That is safe rather
-  // than incidental — noise only ever ADDS time, so a slow denominator can only
-  // make the ratio smaller and the assertion pass. The bound is therefore set
-  // by how large a genuine regression makes the ratio, not by how precisely the
-  // small sample can be timed. Do not tighten it toward the measured ~18 on the
-  // assumption that both samples are now precise; the denominator is not.
-  it("grows with the key length, not with its square", () => {
-    const at100k = cheapestMs(() => isSecretKey("A".repeat(100_000)), 2_000);
-
-    // Asserted before the larger sample is taken, so a quadratic scan fails
-    // here in seconds with a legible message rather than spending twenty
-    // minutes on 1,600,000 characters and reporting a timeout. This one takes
-    // ~2 ms, so the ceiling is 250x above it; the quadratic version took 4.8 s
-    // at this size, so the ceiling is ~10x below that. The wide side is the
-    // one that matters for flakiness.
-    expect(at100k).toBeLessThan(500);
-
-    const at1600k = cheapestMs(() => isSecretKey("A".repeat(1_600_000)), 4_000);
-
-    // Measured ~18 for this 16x span, against ~16 predicted for a linear scan
-    // and ~256 for a quadratic one. 48 is 2.6x above what is observed and 5x
-    // below what a regression would produce.
-    expect(at1600k / at100k).toBeLessThan(48);
-
-    // An absolute ceiling as well, because it does not depend on the ratio
-    // holding. Measured ~37 ms, so this sits ~54x above what a linear scan
-    // costs. The quadratic version took 4.8 s at 100,000 characters, which
-    // scales to ~20 minutes at 1,600,000 — about 600x this bound.
-    expect(at1600k).toBeLessThan(2_000);
-  }, 180_000);
+  it.each<[string, (n: number) => string]>([
+    ["an uppercase run", (n) => "A".repeat(n)],
+    ["alternating case", (n) => "aB".repeat(n / 2)],
+    ["a separator run", (n) => "-".repeat(n)],
+    ["digits then uppercase", (n) => "1A".repeat(n / 2)],
+  ])(
+    "stays inside its CPU budget on %s",
+    (_label, build) => {
+      const key = build(LENGTH);
+      const cost = cheapestCpuMs(
+        () => isSecretKey(key),
+        BUDGET_MS,
+        4 * BUDGET_MS,
+      );
+      expect(cost).toBeLessThan(BUDGET_MS);
+    },
+    60_000,
+  );
 });
 
 // The rewrite above replaced four chained regex passes with a hand-written
