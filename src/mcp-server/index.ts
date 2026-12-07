@@ -84,6 +84,7 @@ import { PACKAGE_VERSION } from "../version.js";
 import { MARKET_DATA_TYPE_PARAMS } from "../enums.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import {
+  assertUsableLegQuantities,
   runSanityChecks,
   runStoredDryRunChecks,
   isCleanDryRun,
@@ -1163,9 +1164,10 @@ const TOKEN_SPENT_FATE: Readonly<Record<string, string>> = {
  * is already forced non-retryable WITH reconciliation advice by
  * `adaptRequestFailure`, which knows whether the request may have landed, and that
  * advice must not be overwritten with "re-run the dry-run". Nor can a
- * `runSanityChecks` failure arrive dressed as one of these — its reads swallow
- * their own failures into warnings and its hard blocks throw
- * `sanity_check_failed`.
+ * `runSanityChecks` failure arrive dressed as one of these — a failed account
+ * read is either refused with `sanity_check_failed` (the order might open a
+ * position) or turned into a warning (every leg closes), and its other hard
+ * blocks throw `sanity_check_failed` too.
  *
  * Returned through `sanitizedErrorResult`, never rethrown, because redaction is
  * deliberately not idempotent.
@@ -5233,14 +5235,16 @@ export class TastytradeMCPServer {
 
       case "tastytrade_place_order": {
         // Confirmation-token-bound dry-run-first flow.
-        //   1. consumeToken — throws confirmation_expired / dry_run_required
+        //   1. assertUsableLegQuantities — throws validation for an opening
+        //      leg with no quantity, before the token is spent.
+        //   2. consumeToken — throws confirmation_expired / dry_run_required
         //      / validation if the token is missing, expired, or bound to
         //      different args.
-        //   2. runSanityChecks — uses the dry-run result captured at issue
+        //   3. runSanityChecks — uses the dry-run result captured at issue
         //      time + live account state. Throws sanity_check_failed on
         //      hard blocks; returns soft warnings otherwise.
-        //   3. POST the live order.
-        //   4. Return PlacedOrderResponse + sanity_warnings.
+        //   4. POST the live order.
+        //   5. Return PlacedOrderResponse + sanity_warnings.
         const actionError = validateLegActions(args.legs);
         if (actionError) {
           return errorResult({
@@ -5253,6 +5257,7 @@ export class TastytradeMCPServer {
         const quantityError = validateLegQuantities(args.legs);
         if (quantityError) return legQuantityRefusal(quantityError);
         const orderBody = buildOrderBody(args);
+        assertUsableLegQuantities(orderBody);
         const tokenEntry = consumeToken(
           args.confirmation_token,
           "place_order",
@@ -5632,6 +5637,7 @@ export class TastytradeMCPServer {
         const quantityError = validateComplexLegQuantities(args);
         if (quantityError) return legQuantityRefusal(quantityError);
         const body = buildComplexOrderBody(args);
+        assertUsableLegQuantities(body as OutboundOrderBody);
         const tokenEntry = consumeToken(
           args.confirmation_token,
           "place_complex_order",
