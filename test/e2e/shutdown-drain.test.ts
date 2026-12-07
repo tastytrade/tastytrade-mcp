@@ -24,6 +24,22 @@ const ACCT = "5WX00001";
 const BALANCES = `/accounts/${ACCT}/balances`;
 const POSITIONS = `/accounts/${ACCT}/positions`;
 const POSITION_LIMIT = `/accounts/${ACCT}/position-limit`;
+const TRADING_STATUS = `/accounts/${ACCT}/trading-status`;
+
+const ALL_LIMITS = {
+  "account-number": ACCT,
+  "equity-order-size": 1_000_000,
+  "equity-option-order-size": 1_000_000,
+  "future-order-size": 1_000_000,
+  "future-option-order-size": 1_000_000,
+};
+const CLEAN_STATUS = {
+  "account-number": ACCT,
+  "is-frozen": false,
+  "is-closing-only": false,
+  "is-in-margin-call": false,
+  "is-risk-reducing-only": false,
+};
 
 let h: Harness | undefined;
 
@@ -142,12 +158,12 @@ describe("a submit that has not yet been sent when shutdown begins", () => {
     {
       matcher: POSITION_LIMIT,
       method: "GET",
-      reply: { data: {}, delayMs: 300 },
+      reply: { data: ALL_LIMITS, delayMs: 300 },
     },
     {
-      matcher: `/accounts/${ACCT}/trading-status`,
+      matcher: TRADING_STATUS,
       method: "GET",
-      reply: { data: {} },
+      reply: { data: CLEAN_STATUS },
     },
     {
       matcher: `/accounts/${ACCT}/orders/dry-run`,
@@ -277,11 +293,11 @@ describe("a call that is running when the signal arrives, through close()", () =
     };
     h = await createHarness({
       routes: [
-        { matcher: POSITION_LIMIT, method: "GET", reply: { data: {} } },
+        { matcher: POSITION_LIMIT, method: "GET", reply: { data: ALL_LIMITS } },
         {
-          matcher: `/accounts/${ACCT}/trading-status`,
+          matcher: TRADING_STATUS,
           method: "GET",
-          reply: { data: {} },
+          reply: { data: CLEAN_STATUS },
         },
         {
           matcher: `/accounts/${ACCT}/orders/dry-run`,
@@ -344,11 +360,11 @@ describe("a call that is running when the signal arrives, through close()", () =
     };
     h = await createHarness({
       routes: [
-        { matcher: POSITION_LIMIT, method: "GET", reply: { data: {} } },
+        { matcher: POSITION_LIMIT, method: "GET", reply: { data: ALL_LIMITS } },
         {
-          matcher: `/accounts/${ACCT}/trading-status`,
+          matcher: TRADING_STATUS,
           method: "GET",
-          reply: { data: {} },
+          reply: { data: CLEAN_STATUS },
         },
         {
           matcher: `/accounts/${ACCT}/orders/dry-run`,

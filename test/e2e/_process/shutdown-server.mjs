@@ -27,6 +27,20 @@ const replies = {
       { value: "0.05" },
     ],
   },
+  [`GET /accounts/${ACCT}/trading-status`]: {
+    "account-number": ACCT,
+    "is-frozen": false,
+    "is-closing-only": false,
+    "is-in-margin-call": false,
+    "is-risk-reducing-only": false,
+  },
+  [`GET /accounts/${ACCT}/position-limit`]: {
+    "account-number": ACCT,
+    "equity-order-size": 1000000,
+    "equity-option-order-size": 1000000,
+    "future-order-size": 1000000,
+    "future-option-order-size": 1000000,
+  },
   [`POST /accounts/${ACCT}/orders/dry-run`]: {
     order: { id: 1, status: "Received" },
     warnings: [],
