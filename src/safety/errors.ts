@@ -52,10 +52,12 @@ export const TOOL_ERROR_CODES = [
    */
   "request_cancelled",
   /**
-   * A READ tool's result, or a resource read, was larger than one result may be, so
-   * it was not returned. The call made no change (a dry run's confirmation token
-   * is not returned either); the hint names a narrower call. Never produced for a write or destructive tool, whose
-   * change has already happened by the time its result is measured.
+   * A READ tool's result, or a resource read, was over the size limit
+   * (TASTYTRADE_MAX_RESULT_BYTES), so it was not returned. The call made no
+   * change (a dry run's confirmation token is not returned either), and the
+   * hint says what to ask for instead. Never produced for a write or
+   * destructive tool, whose change has already happened by the time its result
+   * is measured.
    */
   "result_too_large",
   "upstream_error",

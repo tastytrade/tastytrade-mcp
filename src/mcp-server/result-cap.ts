@@ -1,6 +1,6 @@
 /**
  * The size limit on what a READ tool, or a resource read, may hand back in one
- * result, and the hint that tells the agent which narrower call to make instead.
+ * result, and the hint that tells the agent what to ask for instead.
  *
  * Why a limit at all. The result bounds in index.ts (`boundResultContent`) are per
  * leaf: they cap the length of any one string and the depth and node count of the
@@ -11,6 +11,12 @@
  * client with an error that names no remedy. The limit makes the failure early,
  * explicit and actionable.
  *
+ * What is counted. The payload once, as compact JSON: the UTF-8 bytes of each text
+ * block re-serialised without indentation. The structured copy of the same payload,
+ * the provenance notice and `_meta` are not counted. So the limit is a budget on how
+ * much data one answer carries, not on bytes on the wire, which for a JSON payload
+ * run to two or three times the count (the indented text plus the structured copy).
+ *
  * Reads only. A write or destructive tool's result is never measured here: by the
  * time it exists the change has already happened, and telling an agent that a call
  * "failed" because its answer was long invites it to repeat the change.
@@ -18,46 +24,86 @@
 
 import type { ToolError } from "../safety/errors.js";
 
-/** One tool result, or one resource body, may not exceed this many bytes (1 MiB). */
-export const RESULT_LIMIT_BYTES = 1_048_576;
+/** Environment variable that sets the limit, in bytes. */
+export const MAX_RESULT_BYTES_ENV_VAR = "TASTYTRADE_MAX_RESULT_BYTES";
 
 /**
- * The bytes a tool result puts on the wire: every text block (the provenance
- * notice included, once it has been appended), plus the structured mirror of the
- * same payload. All are sent, so all count; measuring the text alone would let a
- * result of just under the limit double past it. `_meta` is not counted, and
- * neither is the JSON string escaping the message adds on the wire: the figure is
- * UTF-8 bytes of the text and of the compact-JSON structured mirror, so what
- * actually goes out can be somewhat larger (about 11% on a sample of short-key
- * records).
+ * Default limit: 4 MiB of compact JSON. Admits the nested option chain of the most
+ * heavily listed underlyings (about 1.7 MB for SPY) with room to spare, and the
+ * compact chain at about half that.
  */
-export function measureToolResult(result: {
-  content?: unknown;
-  structuredContent?: unknown;
-}): number {
-  let bytes = 0;
-  if (Array.isArray(result.content)) {
-    for (const block of result.content) {
-      if (
-        block &&
-        typeof block === "object" &&
-        (block as { type?: unknown }).type === "text" &&
-        typeof (block as { text?: unknown }).text === "string"
-      ) {
-        bytes += Buffer.byteLength((block as { text: string }).text, "utf8");
-      }
-    }
-  }
-  if (result.structuredContent !== undefined) {
-    bytes += Buffer.byteLength(
-      JSON.stringify(result.structuredContent) ?? "",
-      "utf8",
-    );
-  }
-  return bytes;
+export const DEFAULT_MAX_RESULT_BYTES = 4 * 1024 * 1024;
+
+/**
+ * Resolve the limit from the environment. Same shape, and the same refusals, as
+ * the transport settings in oauth-client.ts: anything that is not a finite
+ * positive number falls back to the default and says so on stderr. There is
+ * deliberately no value that switches the limit off.
+ */
+export function resolveMaxResultBytes(): number {
+  const raw = process.env[MAX_RESULT_BYTES_ENV_VAR];
+  if (raw === undefined) return DEFAULT_MAX_RESULT_BYTES;
+
+  const parsed = Number(raw.trim());
+  if (Number.isFinite(parsed) && parsed > 0) return parsed;
+
+  // stderr, never stdout: stdout carries the MCP protocol.
+  console.error(
+    `[tastytrade-mcp] WARNING: ${MAX_RESULT_BYTES_ENV_VAR} is not a usable ` +
+      `positive number of bytes (got ${JSON.stringify(raw)}) — falling back to ` +
+      `the ${DEFAULT_MAX_RESULT_BYTES}-byte default. The result-size limit has ` +
+      `NOT been disabled. Set a plain integer of bytes (e.g. 4194304).`,
+  );
+  return DEFAULT_MAX_RESULT_BYTES;
 }
 
-/** Which narrower call to suggest, for which tools. */
+const utf8 = (s: string): number => Buffer.byteLength(s, "utf8");
+
+/** A JSON text's compact size; text that is not JSON counts as itself. */
+function compactTextBytes(text: string): number {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return utf8(text);
+  }
+  return utf8(JSON.stringify(parsed));
+}
+
+/** The text blocks of a tool result. Other block types are not counted. */
+function textBlocks(result: { content?: unknown }): string[] {
+  if (!Array.isArray(result.content)) return [];
+  const texts: string[] = [];
+  for (const block of result.content) {
+    if (
+      block &&
+      typeof block === "object" &&
+      (block as { type?: unknown }).type === "text" &&
+      typeof (block as { text?: unknown }).text === "string"
+    ) {
+      texts.push((block as { text: string }).text);
+    }
+  }
+  return texts;
+}
+
+/**
+ * The size of a tool result as the limit counts it: the compact-JSON bytes of
+ * every text block. `structuredContent` is the same payload again, so it is not
+ * added.
+ */
+export function measureToolResult(result: { content?: unknown }): number {
+  return textBlocks(result).reduce((n, t) => n + compactTextBytes(t), 0);
+}
+
+/** The size of a resource body: a string as itself, anything else as compact JSON. */
+export function measureResourceBody(value: unknown): number {
+  return typeof value === "string"
+    ? utf8(value)
+    : utf8(JSON.stringify(value) ?? "");
+}
+
+/** What to suggest, for which tools. */
 export interface CapHintRow {
   /** The tools this row answers for. */
   readonly tools: readonly string[];
@@ -66,24 +112,37 @@ export interface CapHintRow {
   readonly hint: string;
 }
 
-const CHAIN_TOOLS = [
-  "tastytrade_get_option_chain",
-  "tastytrade_get_option_chain_nested",
-];
-
 /**
- * Rows are checked in order and the first match wins. Tools that take `per_page`
- * are listed explicitly; a test derives the same set from the tool list, so a new
- * paged read tool fails until it is placed in a row.
+ * Rows are checked in order and the first match wins. A row never names one of its
+ * own tools, and every tool it names returns the same contracts in fewer bytes per
+ * contract, or a single contract, so the call it suggests is not refused for the
+ * same underlying at the size that tripped this one. Where nothing smaller exists,
+ * the hint says so. Tools that take `per_page` are listed explicitly; a test
+ * derives the same set from the tool list, so a new paged read tool fails until it
+ * is placed in a row.
  */
 export const CAP_HINT_ROWS: readonly CapHintRow[] = [
   {
-    tools: CHAIN_TOOLS,
+    tools: ["tastytrade_get_option_chain"],
+    names: [
+      "tastytrade_get_option_chain_nested",
+      "tastytrade_get_option_chain_compact",
+      "tastytrade_get_equity_option",
+    ],
+    hint: "Call tastytrade_get_option_chain_nested or tastytrade_get_option_chain_compact instead: they list every contract by symbol, at about a seventh and a fourteenth of the bytes per contract. Then fetch the contracts you need one at a time with tastytrade_get_equity_option.",
+  },
+  {
+    tools: ["tastytrade_get_option_chain_nested"],
     names: [
       "tastytrade_get_option_chain_compact",
       "tastytrade_get_equity_option",
     ],
-    hint: "Call tastytrade_get_option_chain_compact instead, or fetch specific contracts with tastytrade_get_equity_option.",
+    hint: "Call tastytrade_get_option_chain_compact instead: it lists the same contracts at about half the bytes per contract. Or fetch contracts you can name by OCC symbol with tastytrade_get_equity_option.",
+  },
+  {
+    tools: ["tastytrade_get_option_chain_compact"],
+    names: ["tastytrade_get_equity_option"],
+    hint: "There is no smaller chain listing, and the chain tools take no expiration or strike filter, so this underlying's chain cannot be listed under the current limit. Fetch contracts you can name by OCC symbol with tastytrade_get_equity_option, or have the limit raised.",
   },
   {
     tools: ["tastytrade_get_futures_option_chain_full"],
@@ -91,7 +150,12 @@ export const CAP_HINT_ROWS: readonly CapHintRow[] = [
       "tastytrade_get_futures_option_chains",
       "tastytrade_get_future_option",
     ],
-    hint: "Call tastytrade_get_futures_option_chains instead, or tastytrade_get_future_option for specific contracts.",
+    hint: "Call tastytrade_get_futures_option_chains instead: it lists every contract by symbol, grouped by expiration, at a small fraction of the bytes per contract. Then fetch the contracts you need one at a time with tastytrade_get_future_option.",
+  },
+  {
+    tools: ["tastytrade_get_futures_option_chains"],
+    names: ["tastytrade_get_future_option"],
+    hint: "There is no smaller futures-option chain listing, and the chain tools take no expiration or strike filter, so this product's chain cannot be listed under the current limit. Fetch contracts you can name with tastytrade_get_future_option, or have the limit raised.",
   },
   {
     // Lists that take both a page size and a date range.
@@ -144,42 +208,53 @@ function refusalLead(toolName: string | undefined): string {
 const withSeparators = (n: number): string => n.toLocaleString("en-US");
 
 /**
- * The refusal for a result of `bytes` bytes. The size is given in bytes, not
- * MiB, so a result one byte over the limit never reads "1.00 MiB, over the
- * 1.00 MiB limit". Not retryable: the same call would
- * produce the same oversize answer. Pass the tool name to get its narrower-call
- * hint. Omit it for a resource read, which gets the generic hint and says
- * "resource read" instead of "tool result".
+ * The refusal for a result of `bytes` bytes against a limit of `limit`. Sizes are
+ * given in bytes, so a result one byte over never reads as equal to the limit.
+ * Not retryable: the same call would produce the same oversize answer. Pass the
+ * tool name to get its hint; omit it for a resource read, which gets the generic
+ * hint and says "resource read" instead of "tool result".
  */
 export function resultTooLargeError(
   bytes: number,
+  limit: number,
   toolName?: string,
 ): ToolError {
   const what = toolName === undefined ? "resource read" : "tool result";
   return {
     code: "result_too_large",
-    message: `The result is ${withSeparators(bytes)} bytes, over the ${withSeparators(RESULT_LIMIT_BYTES)}-byte (1 MiB) limit for one ${what}, so it was not returned.`,
+    message: `The result is ${withSeparators(bytes)} bytes as compact JSON, over the ${withSeparators(limit)}-byte limit for one ${what} set by ${MAX_RESULT_BYTES_ENV_VAR}, so it was not returned.`,
     retryable: false,
     hint: `${refusalLead(toolName)} ${capHintFor(toolName)}`,
   };
 }
 
 /**
- * The refusal for a tool result, or `undefined` when it is within the limit.
- * Exactly {@link RESULT_LIMIT_BYTES} passes; one byte more is refused.
+ * The refusal for a tool result, or `undefined` when it is within `limit`.
+ * Exactly `limit` passes; one byte more is refused.
+ *
+ * The dispatcher renders every JSON text block with `JSON.stringify` before this
+ * runs, and indented output of `JSON.stringify` is never shorter than the compact
+ * output for the same value. So a result whose text is already within the limit
+ * is within it, and the parse in {@link measureToolResult} is skipped.
  */
 export function resultCapRefusal(
-  result: { content?: unknown; structuredContent?: unknown },
+  result: { content?: unknown },
   toolName: string,
+  limit: number,
 ): ToolError | undefined {
+  const asSent = textBlocks(result).reduce((n, t) => n + utf8(t), 0);
+  if (asSent <= limit) return undefined;
   const bytes = measureToolResult(result);
-  return bytes > RESULT_LIMIT_BYTES
-    ? resultTooLargeError(bytes, toolName)
+  return bytes > limit
+    ? resultTooLargeError(bytes, limit, toolName)
     : undefined;
 }
 
-/** The refusal for the text of a resource read, or `undefined` within the limit. */
-export function resourceCapRefusal(text: string): ToolError | undefined {
-  const bytes = Buffer.byteLength(text, "utf8");
-  return bytes > RESULT_LIMIT_BYTES ? resultTooLargeError(bytes) : undefined;
+/** The refusal for a resource body, or `undefined` when it is within `limit`. */
+export function resourceCapRefusal(
+  value: unknown,
+  limit: number,
+): ToolError | undefined {
+  const bytes = measureResourceBody(value);
+  return bytes > limit ? resultTooLargeError(bytes, limit) : undefined;
 }

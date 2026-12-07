@@ -80,7 +80,11 @@ import {
 } from "../safety/bounded-text.js";
 import { consumeToken, issueToken } from "../safety/confirmation.js";
 import { PACKAGE_VERSION } from "../version.js";
-import { resourceCapRefusal, resultCapRefusal } from "./result-cap.js";
+import {
+  resolveMaxResultBytes,
+  resourceCapRefusal,
+  resultCapRefusal,
+} from "./result-cap.js";
 // The closed map both surfaces on the /market-data/by-type instrument-type
 // dimension read. It lives beside `InstrumentType`, whose wire values it is
 // keyed on — see MARKET_DATA_TYPE_PARAMS for why one copy matters.
@@ -3203,6 +3207,8 @@ export class TastytradeMCPServer {
    * built here, and the transport change that would make it a publish blocker.
    */
   private readonly accountScope: AccountScope;
+  /** The largest read result returned, in compact-JSON bytes. Set once, at startup. */
+  private readonly maxResultBytes: number;
 
   /**
    * @param config      Explicit configuration. Omit to read the environment.
@@ -3216,6 +3222,7 @@ export class TastytradeMCPServer {
     clientOptions?: TastytradeClientOptions,
   ) {
     this.readOnlyMode = isReadOnlyModeEnabled();
+    this.maxResultBytes = resolveMaxResultBytes();
 
     // Initialize client with config or environment variables. Credentials come
     // from the environment only — there is no tool that can set them at
@@ -3441,21 +3448,23 @@ export class TastytradeMCPServer {
           // wrote, so bounding them would clip the server's own documentation
           // for no gain.
           const boundedBody = boundedDeep(data, RESULT_BOUNDS);
-          const bodyText =
-            typeof boundedBody.value === "string"
-              ? boundedBody.value
-              : JSON.stringify(boundedBody.value, null, 2);
-          // The same size cap a read tool has, on the same bytes the client
-          // receives. Only this branch is measured: the static resources are
-          // compiled-in markdown of a fixed size.
-          const tooLarge = resourceCapRefusal(bodyText);
+          // The same size limit a read tool has, measured the same way: the body
+          // as compact JSON. Only this branch is measured: the static resources
+          // are compiled-in markdown of a fixed size.
+          const tooLarge = resourceCapRefusal(
+            boundedBody.value,
+            this.maxResultBytes,
+          );
           if (tooLarge) throw protocolError(MCP_ERROR_INVALID_PARAMS, tooLarge);
           return {
             contents: [
               {
                 uri,
                 mimeType: tmpl.template.mimeType,
-                text: bodyText,
+                text:
+                  typeof boundedBody.value === "string"
+                    ? boundedBody.value
+                    : JSON.stringify(boundedBody.value, null, 2),
               },
             ],
             _meta: {
@@ -3834,20 +3843,18 @@ export class TastytradeMCPServer {
           // `firstIsJson`.
         }
       }
-      // The provenance marker goes on before the size cap is measured, so the
-      // block it appends counts toward the limit. The limit is on text and
-      // structuredContent bytes; `_meta` and wire escaping are not counted.
-      // It is still the last thing added to the content, so the block is not
-      // itself parsed, bounded, or mirrored.
-      attachProvenance(result, boundedContent.tally);
-      // The size cap, on READ tools only, measured after the structured mirror
-      // and the provenance block are in place because all of them go on the wire.
-      // A write or destructive result is never refused here: the change has
-      // already happened, and an agent told that a call failed may repeat it.
+      // The size limit, on READ tools only: the bounded payload as compact JSON,
+      // measured before the provenance block is appended because that block is
+      // not part of the payload. A write or destructive result is never refused
+      // here: the change has already happened, and an agent told that a call
+      // failed may repeat it.
       if (result && !result.isError && accessClassFor(annotations) === "read") {
-        const refusal = resultCapRefusal(result, name);
+        const refusal = resultCapRefusal(result, name, this.maxResultBytes);
         if (refusal) throw toolError(refusal);
       }
+      // The provenance marker goes on last, so the block it appends is not
+      // itself parsed, bounded, or mirrored.
+      attachProvenance(result, boundedContent.tally);
       return result;
     } catch (e) {
       // adaptError already ran the value through sanitizeToolError, so this

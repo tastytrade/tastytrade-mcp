@@ -1,9 +1,9 @@
 /**
- * The result cap: what is measured, where the line is, and that every hint
- * names a real read tool and a call that would help.
+ * The result cap: what is measured, where the line is, how the limit is set, and
+ * that every hint names a real read tool and never the call that was refused.
  */
 
-import { describe, it, expect } from "@jest/globals";
+import { describe, it, expect, afterEach, jest } from "@jest/globals";
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
 import {
   TastytradeMCPServer,
@@ -12,10 +12,13 @@ import {
 import { accessClassFor } from "../../src/mcp-server/annotations.js";
 import {
   CAP_HINT_ROWS,
+  DEFAULT_MAX_RESULT_BYTES,
   GENERIC_CAP_HINT,
-  RESULT_LIMIT_BYTES,
+  MAX_RESULT_BYTES_ENV_VAR,
   capHintFor,
+  measureResourceBody,
   measureToolResult,
+  resolveMaxResultBytes,
   resourceCapRefusal,
   resultCapRefusal,
 } from "../../src/mcp-server/result-cap.js";
@@ -33,22 +36,41 @@ const READ_NAMES = new Set(READ_TOOLS.map((t) => t.name));
 const hasParam = (tool: Tool, param: string): boolean =>
   Object.keys(tool.inputSchema.properties ?? {}).includes(param);
 
-/** A text block of exactly `bytes` ASCII bytes. */
+/** A text block of exactly `bytes` ASCII bytes that is not JSON. */
 const text = (bytes: number) => ({ type: "text", text: "a".repeat(bytes) });
+/** A text block holding `value` the way the dispatcher renders it: indented. */
+const json = (value: unknown) => ({
+  type: "text",
+  text: JSON.stringify(value, null, 2),
+});
 
 describe("measureToolResult", () => {
-  it("counts the UTF-8 bytes of the text and of the structured mirror", () => {
-    // "é" is two bytes. The mirror serialises to {"a":"é"}, ten bytes. Both are
-    // sent to the client, so both are counted.
-    expect(
-      measureToolResult({
-        content: [{ type: "text", text: "é" }],
-        structuredContent: { a: "é" },
-      }),
-    ).toBe(12);
+  it("counts a JSON block as compact JSON, not as the indented text it is sent as", () => {
+    const value = { a: [1, 2], b: { c: "é" } };
+    const compact = Buffer.byteLength(JSON.stringify(value), "utf8");
+    expect(compact).toBe(26);
+    expect(measureToolResult({ content: [json(value)] })).toBe(compact);
+    expect(Buffer.byteLength(json(value).text, "utf8")).toBeGreaterThan(
+      compact,
+    );
   });
 
-  it("counts every text block and ignores other block types", () => {
+  it("counts the UTF-8 bytes of the payload, so a two-byte character is two", () => {
+    // ["é"] is 5 characters and 6 bytes.
+    expect(measureToolResult({ content: [json(["é"])] })).toBe(6);
+  });
+
+  it("does not add the structured copy of the payload", () => {
+    const value = { v: "x".repeat(1000) };
+    expect(
+      measureToolResult({
+        content: [json(value)],
+        structuredContent: value,
+      } as { content: unknown }),
+    ).toBe(Buffer.byteLength(JSON.stringify(value), "utf8"));
+  });
+
+  it("counts a block that is not JSON as its own bytes, and ignores other block types", () => {
     expect(
       measureToolResult({
         content: [text(3), { type: "image", data: "xxxxxxxx" }, text(4)],
@@ -56,54 +78,65 @@ describe("measureToolResult", () => {
     ).toBe(7);
   });
 
-  it("is zero for a result with neither", () => {
+  it("is zero for a result with no content", () => {
     expect(measureToolResult({})).toBe(0);
   });
 });
 
 describe("the limit", () => {
-  it("passes a result of exactly 1 MiB and refuses one byte more", () => {
-    expect(RESULT_LIMIT_BYTES).toBe(1_048_576);
+  const LIMIT = 1_000;
+  /** A JSON block whose compact form is exactly `bytes` bytes: a quoted string. */
+  const compactOf = (bytes: number) => json("a".repeat(bytes - 2));
+
+  it("defaults to 4 MiB", () => {
+    expect(DEFAULT_MAX_RESULT_BYTES).toBe(4_194_304);
+  });
+
+  it("passes a result of exactly the limit and refuses one byte more", () => {
     expect(
-      resultCapRefusal({ content: [text(1_048_576)] }, "tastytrade_get_orders"),
+      resultCapRefusal({ content: [compactOf(LIMIT)] }, "x", LIMIT),
     ).toBeUndefined();
     const refusal = resultCapRefusal(
-      { content: [text(1_048_577)] },
+      { content: [compactOf(LIMIT + 1)] },
       "tastytrade_get_orders",
+      LIMIT,
     );
     expect(refusal?.code).toBe("result_too_large");
     expect(refusal?.retryable).toBe(false);
     expect(refusal?.message).toBe(
-      "The result is 1,048,577 bytes, over the 1,048,576-byte (1 MiB) limit for one tool result, so it was not returned.",
+      "The result is 1,001 bytes as compact JSON, over the 1,000-byte limit for one tool result set by TASTYTRADE_MAX_RESULT_BYTES, so it was not returned.",
     );
   });
 
-  it("adds the structured mirror to the text before comparing", () => {
-    const half = 600_000;
-    const refusal = resultCapRefusal(
-      {
-        content: [text(half)],
-        structuredContent: { v: "a".repeat(half) },
-      },
-      "tastytrade_get_orders",
+  it("passes a result whose indented text is over the limit when its compact JSON is not", () => {
+    // 100 numbers: about 400 bytes indented, under 300 compact.
+    const value = Array.from({ length: 100 }, (_, i) => i);
+    const block = json(value);
+    const limit = Buffer.byteLength(JSON.stringify(value), "utf8");
+    expect(Buffer.byteLength(block.text, "utf8")).toBeGreaterThan(limit);
+    expect(resultCapRefusal({ content: [block] }, "x", limit)).toBeUndefined();
+    expect(resultCapRefusal({ content: [block] }, "x", limit - 1)?.code).toBe(
+      "result_too_large",
     );
-    expect(refusal?.message).toContain("1,200,008 bytes");
   });
 
-  it("reports the size in bytes, with separators", () => {
-    const refusal = resultCapRefusal(
-      { content: [text(3 * 1_048_576)] },
-      "tastytrade_get_orders",
-    );
-    expect(refusal?.message).toBe(
-      "The result is 3,145,728 bytes, over the 1,048,576-byte (1 MiB) limit for one tool result, so it was not returned.",
-    );
+  it("applies the same line at the default", () => {
+    const at = { content: [compactOf(DEFAULT_MAX_RESULT_BYTES)] };
+    const over = { content: [compactOf(DEFAULT_MAX_RESULT_BYTES + 1)] };
+    expect(
+      resultCapRefusal(at, "tastytrade_get_orders", DEFAULT_MAX_RESULT_BYTES),
+    ).toBeUndefined();
+    expect(
+      resultCapRefusal(over, "tastytrade_get_orders", DEFAULT_MAX_RESULT_BYTES)
+        ?.message,
+    ).toContain("4,194,305 bytes as compact JSON, over the 4,194,304-byte");
   });
 
   it("tells the truth about a dry run: no token was returned, not just 'nothing changed'", () => {
     const refusal = resultCapRefusal(
-      { content: [text(1_048_577)] },
+      { content: [text(LIMIT + 1)] },
       "tastytrade_dry_run_order",
+      LIMIT,
     );
     expect(refusal?.hint).toBe(
       "No order was placed or changed, and the confirmation token this dry run created was not returned, so it cannot be used; repeating the dry run unchanged will give the same answer. " +
@@ -113,8 +146,9 @@ describe("the limit", () => {
 
   it("does not mention a token for an ordinary read", () => {
     const refusal = resultCapRefusal(
-      { content: [text(1_048_577)] },
+      { content: [text(LIMIT + 1)] },
       "tastytrade_get_accounts",
+      LIMIT,
     );
     expect(refusal?.hint).toBe(
       "The call made no change; repeating it unchanged will give the same answer. " +
@@ -122,17 +156,61 @@ describe("the limit", () => {
     );
   });
 
-  it("applies the same line to a resource body", () => {
-    expect(resourceCapRefusal("a".repeat(1_048_576))).toBeUndefined();
-    const refusal = resourceCapRefusal("é".repeat(524_289));
+  it("applies the same measure and line to a resource body", () => {
+    const value = { items: ["é".repeat(10)] };
+    const bytes = measureResourceBody(value);
+    expect(bytes).toBe(Buffer.byteLength(JSON.stringify(value), "utf8"));
+    expect(measureResourceBody("é")).toBe(2);
+    expect(resourceCapRefusal(value, bytes)).toBeUndefined();
+    const refusal = resourceCapRefusal(value, bytes - 1);
     expect(refusal?.code).toBe("result_too_large");
-    expect(refusal?.message).toContain("1,048,578 bytes");
+    expect(refusal?.message).toContain(`${bytes} bytes as compact JSON`);
     expect(refusal?.message).toContain("resource read");
     expect(refusal?.hint).toContain(GENERIC_CAP_HINT);
   });
 });
 
+describe("resolveMaxResultBytes", () => {
+  const saved = process.env[MAX_RESULT_BYTES_ENV_VAR];
+  afterEach(() => {
+    if (saved === undefined) delete process.env[MAX_RESULT_BYTES_ENV_VAR];
+    else process.env[MAX_RESULT_BYTES_ENV_VAR] = saved;
+    jest.restoreAllMocks();
+  });
+
+  it("reads TASTYTRADE_MAX_RESULT_BYTES", () => {
+    expect(MAX_RESULT_BYTES_ENV_VAR).toBe("TASTYTRADE_MAX_RESULT_BYTES");
+  });
+
+  it("returns the default when unset", () => {
+    delete process.env[MAX_RESULT_BYTES_ENV_VAR];
+    expect(resolveMaxResultBytes()).toBe(DEFAULT_MAX_RESULT_BYTES);
+  });
+
+  it("accepts a plain positive integer, surrounding whitespace tolerated", () => {
+    process.env[MAX_RESULT_BYTES_ENV_VAR] = " 8388608 ";
+    expect(resolveMaxResultBytes()).toBe(8_388_608);
+  });
+
+  it.each(["0", "-1", "Infinity", "abc", "", "-5", "1e400", "4MiB"])(
+    "falls back to the default WITH a warning for %p, so the limit cannot be switched off",
+    (raw) => {
+      const warn = jest.spyOn(console, "error").mockImplementation(() => {});
+      process.env[MAX_RESULT_BYTES_ENV_VAR] = raw;
+      expect(resolveMaxResultBytes()).toBe(DEFAULT_MAX_RESULT_BYTES);
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(String(warn.mock.calls[0]?.[0])).toContain(
+        "has NOT been disabled",
+      );
+    },
+  );
+});
+
 describe("the hints", () => {
+  const CHAIN_TOOLS = READ_TOOLS.map((t) => t.name).filter((n) =>
+    /option_chain/.test(n),
+  );
+
   it("each names only registered read tools, and its list equals the names in its text", () => {
     for (const row of CAP_HINT_ROWS) {
       const named = [...row.hint.matchAll(/tastytrade_[a-z_]+/g)].map(
@@ -144,19 +222,68 @@ describe("the hints", () => {
     }
   });
 
-  it("send the option chains to the compact chain and to single contracts", () => {
-    expect(capHintFor("tastytrade_get_option_chain")).toContain(
-      "tastytrade_get_option_chain_compact",
-    );
-    expect(capHintFor("tastytrade_get_option_chain_nested")).toContain(
-      "tastytrade_get_equity_option",
-    );
-    expect(capHintFor("tastytrade_get_futures_option_chain_full")).toContain(
+  it("never suggest the call that was just refused", () => {
+    for (const row of CAP_HINT_ROWS) {
+      for (const tool of row.tools) {
+        expect([tool, row.names.includes(tool)]).toEqual([tool, false]);
+      }
+    }
+  });
+
+  it("give every option-chain tool its own row, never the generic hint", () => {
+    expect(CHAIN_TOOLS.sort()).toEqual([
+      "tastytrade_get_futures_option_chain_full",
       "tastytrade_get_futures_option_chains",
-    );
-    expect(capHintFor("tastytrade_get_futures_option_chain_full")).toContain(
+      "tastytrade_get_option_chain",
+      "tastytrade_get_option_chain_compact",
+      "tastytrade_get_option_chain_nested",
+    ]);
+    for (const tool of CHAIN_TOOLS) {
+      const rows = CAP_HINT_ROWS.filter((r) => r.tools.includes(tool));
+      expect([tool, rows.length]).toEqual([tool, 1]);
+      expect(rows[0].tools).toEqual([tool]);
+    }
+  });
+
+  it("send each chain only to a smaller listing of the same contracts, or to single contracts", () => {
+    // Smaller per contract, from the recorded sandbox shapes: full 568 bytes,
+    // nested 83, compact 42; futures full 1,329, futures nested 46. The e2e suite
+    // shows each target is returned at the size that trips its source.
+    const SINGLE = new Set([
+      "tastytrade_get_equity_option",
       "tastytrade_get_future_option",
-    );
+    ]);
+    const SMALLER: Record<string, string[]> = {
+      tastytrade_get_option_chain: [
+        "tastytrade_get_option_chain_nested",
+        "tastytrade_get_option_chain_compact",
+      ],
+      tastytrade_get_option_chain_nested: [
+        "tastytrade_get_option_chain_compact",
+      ],
+      tastytrade_get_option_chain_compact: [],
+      tastytrade_get_futures_option_chain_full: [
+        "tastytrade_get_futures_option_chains",
+      ],
+      tastytrade_get_futures_option_chains: [],
+    };
+    for (const [tool, smaller] of Object.entries(SMALLER)) {
+      const row = CAP_HINT_ROWS.find((r) => r.tools.includes(tool));
+      const chains = row?.names.filter((n) => !SINGLE.has(n)) ?? [];
+      expect([tool, chains.sort()]).toEqual([tool, [...smaller].sort()]);
+    }
+  });
+
+  it("say so, and name no other chain, where no smaller listing exists", () => {
+    for (const tool of [
+      "tastytrade_get_option_chain_compact",
+      "tastytrade_get_futures_option_chains",
+    ]) {
+      const hint = capHintFor(tool);
+      expect(hint).toContain("no expiration or strike filter");
+      expect(hint).toContain("have the limit raised");
+      expect(hint).not.toMatch(/option_chain/);
+    }
   });
 
   it("put every read tool that takes per_page in the dated or the paged row", () => {
