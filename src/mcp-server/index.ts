@@ -3628,7 +3628,12 @@ export class TastytradeMCPServer {
             boundedBody.value,
             this.maxResultBytes,
           );
-          if (tooLarge) throw protocolError(MCP_ERROR_INVALID_PARAMS, tooLarge);
+          if (tooLarge) {
+            throw protocolError(
+              rpcCodeForResourceError(tooLarge.code),
+              tooLarge,
+            );
+          }
           return {
             contents: [
               {

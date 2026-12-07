@@ -34,25 +34,33 @@ export const MAX_RESULT_BYTES_ENV_VAR = "TASTYTRADE_MAX_RESULT_BYTES";
  */
 export const DEFAULT_MAX_RESULT_BYTES = 4 * 1024 * 1024;
 
+/** The largest limit that can be set: 1 GiB of compact JSON. */
+export const MAX_RESULT_BYTES_CEILING = 1024 * 1024 * 1024;
+
 /**
- * Resolve the limit from the environment. Same shape, and the same refusals, as
- * the transport settings in oauth-client.ts: anything that is not a finite
- * positive number falls back to the default and says so on stderr. There is
- * deliberately no value that switches the limit off.
+ * Resolve the limit from the environment. It must be a whole number of bytes,
+ * written as plain digits, from 1 up to {@link MAX_RESULT_BYTES_CEILING}. Anything
+ * else (a fraction, a sign, hex, an exponent, a larger number) falls back to the
+ * default and says so on stderr. There is deliberately no value that switches the
+ * limit off.
  */
 export function resolveMaxResultBytes(): number {
   const raw = process.env[MAX_RESULT_BYTES_ENV_VAR];
   if (raw === undefined) return DEFAULT_MAX_RESULT_BYTES;
 
-  const parsed = Number(raw.trim());
-  if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  const trimmed = raw.trim();
+  if (/^\d+$/.test(trimmed)) {
+    const parsed = Number(trimmed);
+    if (parsed >= 1 && parsed <= MAX_RESULT_BYTES_CEILING) return parsed;
+  }
 
   // stderr, never stdout: stdout carries the MCP protocol.
   console.error(
     `[tastytrade-mcp] WARNING: ${MAX_RESULT_BYTES_ENV_VAR} is not a usable ` +
-      `positive number of bytes (got ${JSON.stringify(raw)}) — falling back to ` +
+      `number of bytes (got ${JSON.stringify(raw)}) — falling back to ` +
       `the ${DEFAULT_MAX_RESULT_BYTES}-byte default. The result-size limit has ` +
-      `NOT been disabled. Set a plain integer of bytes (e.g. 4194304).`,
+      `NOT been disabled. Set a whole number of bytes written as plain digits, ` +
+      `from 1 to ${MAX_RESULT_BYTES_CEILING} (e.g. 4194304).`,
   );
   return DEFAULT_MAX_RESULT_BYTES;
 }
@@ -188,6 +196,16 @@ export const CAP_HINT_ROWS: readonly CapHintRow[] = [
 export const GENERIC_CAP_HINT =
   "Ask for less: name a specific account, symbol or contract, or narrow the request in whatever other way this tool allows.";
 
+/** The hint for a resource read, which has no row. */
+export const RESOURCE_CAP_HINT =
+  "Ask for less: name a specific account, symbol or contract, or narrow the request in whatever other way this resource allows.";
+
+/** A dry run takes no narrowing arguments, so the only remedy is the limit. */
+export const DRY_RUN_CAP_HINT = `The result was larger than ${MAX_RESULT_BYTES_ENV_VAR} allows, and a dry run cannot be narrowed, so that limit must be raised to see it.`;
+
+const isDryRun = (toolName: string | undefined): boolean =>
+  toolName?.startsWith("tastytrade_dry_run_") === true;
+
 /** The hint for `toolName`: the first row that lists it, else the generic one. */
 export function capHintFor(toolName: string | undefined): string {
   const row = CAP_HINT_ROWS.find((r) => toolName && r.tools.includes(toolName));
@@ -200,7 +218,7 @@ export function capHintFor(toolName: string | undefined): string {
  * token exists: say that none was returned and so none can be used.
  */
 function refusalLead(toolName: string | undefined): string {
-  return toolName?.startsWith("tastytrade_dry_run_")
+  return isDryRun(toolName)
     ? "No order was placed or changed, and the confirmation token this dry run created was not returned, so it cannot be used; repeating the dry run unchanged will give the same answer."
     : "The call made no change; repeating it unchanged will give the same answer.";
 }
@@ -211,7 +229,7 @@ const withSeparators = (n: number): string => n.toLocaleString("en-US");
  * The refusal for a result of `bytes` bytes against a limit of `limit`. Sizes are
  * given in bytes, so a result one byte over never reads as equal to the limit.
  * Not retryable: the same call would produce the same oversize answer. Pass the
- * tool name to get its hint; omit it for a resource read, which gets the generic
+ * tool name to get its hint; omit it for a resource read, which gets the resource
  * hint and says "resource read" instead of "tool result".
  */
 export function resultTooLargeError(
@@ -224,7 +242,13 @@ export function resultTooLargeError(
     code: "result_too_large",
     message: `The result is ${withSeparators(bytes)} bytes as compact JSON, over the ${withSeparators(limit)}-byte limit for one ${what} set by ${MAX_RESULT_BYTES_ENV_VAR}, so it was not returned.`,
     retryable: false,
-    hint: `${refusalLead(toolName)} ${capHintFor(toolName)}`,
+    hint: `${refusalLead(toolName)} ${
+      toolName === undefined
+        ? RESOURCE_CAP_HINT
+        : isDryRun(toolName)
+          ? DRY_RUN_CAP_HINT
+          : capHintFor(toolName)
+    }`,
   };
 }
 

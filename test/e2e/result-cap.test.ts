@@ -14,7 +14,7 @@ import {
 import { createHarness, loadFixture } from "./harness.js";
 import type { Harness, Route } from "./harness.js";
 import { _resetRateLimitsForTest } from "../../src/safety/rate-limit.js";
-import { MCP_ERROR_INVALID_PARAMS } from "../../src/mcp-server/index.js";
+import { MCP_ERROR_INTERNAL } from "../../src/mcp-server/index.js";
 import type { ToolError } from "../../src/safety/errors.js";
 import {
   CAP_HINT_ROWS,
@@ -47,6 +47,7 @@ type Result = {
   isError?: boolean;
   content?: Array<{ type: string; text?: string }>;
   structuredContent?: unknown;
+  _meta?: Record<string, { bounded?: boolean; truncation?: object }>;
 };
 
 const utf8 = (s: string): number => Buffer.byteLength(s, "utf8");
@@ -457,6 +458,18 @@ describe("a refused chain's hint names only calls that are returned for the same
             target.tool,
             false,
           ]);
+          // Returned whole: nothing dropped by the existing bounds either.
+          const provenance = res._meta?.["tastytrade/provenance"];
+          expect([target.tool, provenance?.bounded]).toEqual([
+            target.tool,
+            false,
+          ]);
+          const tally = (provenance?.truncation ?? {}) as Record<
+            string,
+            number
+          >;
+          expect(Object.keys(tally).length).toBeGreaterThan(0);
+          expect(Object.entries(tally).filter(([, n]) => n !== 0)).toEqual([]);
         }
       },
       SLOW,
@@ -500,7 +513,7 @@ describe("resources/read", () => {
   const URI = `tastytrade://accounts/${ACCT}/positions`;
   const POSITIONS = `/accounts/${ACCT}/positions`;
 
-  it("rejects a body over the limit with -32602 and data.code result_too_large", async () => {
+  it("rejects a body over the limit with -32603 and data.code result_too_large, and a hint about this resource", async () => {
     const items = records(200, 1_800);
     const harness = await serve(
       [{ matcher: POSITIONS, method: "GET", reply: { data: { items } } }],
@@ -510,8 +523,10 @@ describe("resources/read", () => {
       () => undefined,
       (e: unknown) => e as { code?: number; data?: ToolError },
     );
-    expect(failure?.code).toBe(MCP_ERROR_INVALID_PARAMS);
+    expect(failure?.code).toBe(MCP_ERROR_INTERNAL);
     expect(failure?.data?.code).toBe("result_too_large");
+    expect(failure?.data?.hint).toContain("this resource allows");
+    expect(failure?.data?.hint).not.toContain("this tool");
     expect(failure?.data?.retryable).toBe(false);
     expect(failure?.data?.message).toContain(
       "bytes as compact JSON, over the 200,000-byte limit for one resource read",

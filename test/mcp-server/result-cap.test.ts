@@ -13,8 +13,11 @@ import { accessClassFor } from "../../src/mcp-server/annotations.js";
 import {
   CAP_HINT_ROWS,
   DEFAULT_MAX_RESULT_BYTES,
+  DRY_RUN_CAP_HINT,
   GENERIC_CAP_HINT,
+  MAX_RESULT_BYTES_CEILING,
   MAX_RESULT_BYTES_ENV_VAR,
+  RESOURCE_CAP_HINT,
   capHintFor,
   measureResourceBody,
   measureToolResult,
@@ -140,8 +143,12 @@ describe("the limit", () => {
     );
     expect(refusal?.hint).toBe(
       "No order was placed or changed, and the confirmation token this dry run created was not returned, so it cannot be used; repeating the dry run unchanged will give the same answer. " +
-        GENERIC_CAP_HINT,
+        DRY_RUN_CAP_HINT,
     );
+    // A dry run cannot be narrowed: the hint says the limit must be raised.
+    expect(refusal?.hint).toContain("TASTYTRADE_MAX_RESULT_BYTES");
+    expect(refusal?.hint).toContain("raised");
+    expect(refusal?.hint).not.toContain("Ask for less");
   });
 
   it("does not mention a token for an ordinary read", () => {
@@ -166,7 +173,9 @@ describe("the limit", () => {
     expect(refusal?.code).toBe("result_too_large");
     expect(refusal?.message).toContain(`${bytes} bytes as compact JSON`);
     expect(refusal?.message).toContain("resource read");
-    expect(refusal?.hint).toContain(GENERIC_CAP_HINT);
+    expect(refusal?.hint).toContain(RESOURCE_CAP_HINT);
+    expect(refusal?.hint).toContain("this resource");
+    expect(refusal?.hint).not.toContain("this tool");
   });
 });
 
@@ -192,7 +201,31 @@ describe("resolveMaxResultBytes", () => {
     expect(resolveMaxResultBytes()).toBe(8_388_608);
   });
 
-  it.each(["0", "-1", "Infinity", "abc", "", "-5", "1e400", "4MiB"])(
+  it("accepts the largest allowed limit, 1 GiB, and one byte", () => {
+    process.env[MAX_RESULT_BYTES_ENV_VAR] = String(MAX_RESULT_BYTES_CEILING);
+    expect(resolveMaxResultBytes()).toBe(1_073_741_824);
+    process.env[MAX_RESULT_BYTES_ENV_VAR] = "1";
+    expect(resolveMaxResultBytes()).toBe(1);
+  });
+
+  it.each([
+    "0",
+    "-1",
+    "Infinity",
+    "abc",
+    "",
+    "-5",
+    "1e400",
+    "4MiB",
+    "1.5",
+    "4194304.0",
+    "0x10",
+    "+100",
+    "1e308",
+    "1e3",
+    "1073741825",
+    "9007199254740993",
+  ])(
     "falls back to the default WITH a warning for %p, so the limit cannot be switched off",
     (raw) => {
       const warn = jest.spyOn(console, "error").mockImplementation(() => {});
@@ -202,6 +235,7 @@ describe("resolveMaxResultBytes", () => {
       expect(String(warn.mock.calls[0]?.[0])).toContain(
         "has NOT been disabled",
       );
+      expect(String(warn.mock.calls[0]?.[0])).toContain("plain digits");
     },
   );
 });

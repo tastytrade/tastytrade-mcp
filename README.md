@@ -162,7 +162,7 @@ knobs, and every one of them has a working default.
 | `TASTYTRADE_HTTP_TIMEOUT_MS`        | Per-request socket timeout (default `30000`)                                 |
 | `TASTYTRADE_HTTP_WALL_CLOCK_MS`     | Per-request wall-clock ceiling (default: 3× the socket timeout)              |
 | `TASTYTRADE_MAX_RESPONSE_BYTES`     | Largest response body accepted (default 32 MiB)                              |
-| `TASTYTRADE_MAX_RESULT_BYTES`       | Largest read result returned, as compact JSON (default 4 MiB)                |
+| `TASTYTRADE_MAX_RESULT_BYTES`       | Largest read result returned, as compact JSON (default 4 MiB, up to 1 GiB)   |
 | `TASTYTRADE_ACCEPT_VERSION`         | Override the `Accept-Version` header (default: today's UTC date)             |
 | `TASTYTRADE_USER_AGENT`             | Override the `User-Agent` header                                             |
 
@@ -371,14 +371,17 @@ The reason this project exists. In order of how much they protect you:
    and stripped of display-hostile codepoints, so it cannot impersonate this
    server's own fields. A read tool's result, and a resource read, is also
    limited in size: 4 MiB (4,194,304 bytes) by default, set with
-   `TASTYTRADE_MAX_RESULT_BYTES`. The limit counts the payload once, as the
+   `TASTYTRADE_MAX_RESULT_BYTES`, a whole number of bytes from 1 to 1 GiB
+   (1,073,741,824); anything else is ignored with a warning on stderr and the
+   default is used. The limit counts the payload once, as the
    UTF-8 bytes of its compact (unindented) JSON. The text block is still sent
    indented, and the structured copy, the provenance notice and `_meta` are
    sent too but not counted, so what goes over the wire is typically two to
    three times the counted size. At the default the nested option chain of a
    heavily listed underlying such as SPY (about 1.7 MB) is returned; the full
    chain for the same underlying is not. Past the limit the call fails with
-   `result_too_large` and a hint saying what to ask for instead. Write and
+   `result_too_large` and a hint saying what to ask for instead (for a dry run,
+   which cannot be narrowed, that the limit must be raised). Write and
    destructive results are never limited, because the change has already
    happened by then.
 
