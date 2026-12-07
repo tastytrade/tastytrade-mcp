@@ -3,12 +3,11 @@
  * Handles tool registration and request routing
  */
 
+import type { Readable, Writable } from "node:stream";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import {
   CallToolRequestSchema,
-  ErrorCode,
-  McpError,
   ListToolsRequestSchema,
   ListResourcesRequestSchema,
   ListResourceTemplatesRequestSchema,
@@ -85,12 +84,22 @@ import {
   resourceCapRefusal,
   resultCapRefusal,
 } from "./result-cap.js";
+import {
+  InFlight,
+  OwedResponses,
+  SHUTDOWN_FLUSH_MS,
+  UNRECOGNISED_TOOL,
+  installShutdownHandlers,
+  shuttingDownRefusal,
+} from "../shutdown.js";
+import type { DrainOutcome, RunningCall, ShutdownSignal } from "../shutdown.js";
 // The closed map both surfaces on the /market-data/by-type instrument-type
 // dimension read. It lives beside `InstrumentType`, whose wire values it is
 // keyed on — see MARKET_DATA_TYPE_PARAMS for why one copy matters.
 import { MARKET_DATA_TYPE_PARAMS } from "../enums.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import {
+  assertUsableLegQuantities,
   runSanityChecks,
   runStoredDryRunChecks,
   isCleanDryRun,
@@ -217,6 +226,98 @@ export function argumentsTooDeep(root: unknown): boolean {
     }
   }
   return false;
+}
+
+const FORBIDDEN_ARGUMENT_KEYS = new Set([
+  "__proto__",
+  "constructor",
+  "prototype",
+]);
+
+/** A key printed bare in a reported path. Any other key is quoted. */
+const PLAIN_PATH_KEY = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+/** Longest caller key echoed in a reported path before it is cut. */
+const MAX_ECHOED_PATH_KEY_CHARS = 32;
+
+/**
+ * A key as a quoted path segment: JSON-quoted, with every character outside
+ * printable ASCII escaped, and cut to `MAX_ECHOED_PATH_KEY_CHARS` with a `…`
+ * after the closing quote. Inside the quotes `…` is escaped, so a bare one can
+ * only mark a cut.
+ */
+function quotePathKey(key: string): string {
+  const cut = key.length > MAX_ECHOED_PATH_KEY_CHARS;
+  const quoted = JSON.stringify(
+    cut ? key.slice(0, MAX_ECHOED_PATH_KEY_CHARS) : key,
+  ).replace(
+    /[^\x20-\x7e]/g,
+    (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`,
+  );
+  return cut ? `${quoted}…` : quoted;
+}
+
+/**
+ * Renders a path as `a.b[0]["c.d"]`, at most `MAX_ECHOED_ARGUMENT_CHARS` long.
+ * When it is longer, leading segments are replaced by `…` so the last one,
+ * the forbidden key, always shows.
+ */
+function renderArgumentPath(path: Array<string | number>): string {
+  const segments = path.map((seg, i) =>
+    typeof seg === "number"
+      ? `[${seg}]`
+      : !PLAIN_PATH_KEY.test(seg) || seg.length > MAX_ECHOED_PATH_KEY_CHARS
+        ? `[${quotePathKey(seg)}]`
+        : i === 0
+          ? seg
+          : `.${seg}`,
+  );
+  const whole = segments.join("");
+  if (whole.length <= MAX_ECHOED_ARGUMENT_CHARS) return whole;
+  let tail = segments.pop()!;
+  while (
+    segments.length > 0 &&
+    segments[segments.length - 1].length + tail.length <
+      MAX_ECHOED_ARGUMENT_CHARS
+  ) {
+    tail = segments.pop()! + tail;
+  }
+  return `…${tail}`;
+}
+
+/**
+ * Returns the path of the first `__proto__`, `constructor` or `prototype` key
+ * found at any depth in the arguments, rendered by `renderArgumentPath`, or
+ * `undefined` if there is none.
+ *
+ * Run it after `argumentsTooDeep`, which bounds the depth and rules out cycles.
+ * Nested objects are copied by assignment (the confirmation canonicalizer) and
+ * merged (the HTTP client), and both silently change these keys.
+ */
+export function forbiddenArgumentKey(root: unknown): string | undefined {
+  const pending: Array<{ value: unknown; path: Array<string | number> }> = [
+    { value: root, path: [] },
+  ];
+  while (pending.length > 0) {
+    const { value, path } = pending.pop()!;
+    if (value === null || typeof value !== "object") continue;
+    if (Array.isArray(value)) {
+      value.forEach((child, i) =>
+        pending.push({ value: child, path: [...path, i] }),
+      );
+      continue;
+    }
+    for (const key of Object.keys(value)) {
+      if (FORBIDDEN_ARGUMENT_KEYS.has(key)) {
+        return renderArgumentPath([...path, key]);
+      }
+      pending.push({
+        value: (value as Record<string, unknown>)[key],
+        path: [...path, key],
+      });
+    }
+  }
+  return undefined;
 }
 
 /**
@@ -510,15 +611,35 @@ export function validateComplexLegQuantities(
  * is irreducible, and api-client's unknown-outcome envelope is the right way to
  * describe a request already on the wire.
  *
+ * The same check covers the server being told to stop: `shuttingDown` is the
+ * server's own state, read here rather than folded into `signal`. On stdio a stop
+ * signal means the client is leaving, so an order it would never hear about is
+ * not started.
+ *
  * The CANCELS are deliberately not gated: refusing to cancel because the client
  * stopped listening leaves a working order live. A cancel reduces exposure and
  * cannot create an obligation, so when in doubt, send it.
  */
 function assertCallerStillWaiting(
   signal: AbortSignal | undefined,
+  shuttingDown: boolean,
   what: string,
 ): void {
-  if (signal?.aborted !== true) return;
+  if (signal?.aborted !== true) {
+    if (!shuttingDown) return;
+    // Told to stop (SIGTERM / SIGINT) during the pre-submit checks.
+    throw toolError({
+      code: "request_cancelled",
+      message:
+        `This server began shutting down before ${what} was sent, so it was NOT sent ` +
+        `and no order was created or changed.`,
+      retryable: false,
+      hint:
+        "Nothing was dispatched, so there is nothing to reconcile. The confirmation " +
+        "token was consumed before this point and does not survive the restart: once " +
+        "the server is running again, run the matching dry_run_* tool and use the new token.",
+    });
+  }
   throw toolError({
     code: "request_cancelled",
     message:
@@ -1078,9 +1199,10 @@ const TOKEN_SPENT_FATE: Readonly<Record<string, string>> = {
  * is already forced non-retryable WITH reconciliation advice by
  * `adaptRequestFailure`, which knows whether the request may have landed, and that
  * advice must not be overwritten with "re-run the dry-run". Nor can a
- * `runSanityChecks` failure arrive dressed as one of these — its reads swallow
- * their own failures into warnings and its hard blocks throw
- * `sanity_check_failed`.
+ * `runSanityChecks` failure arrive dressed as one of these — a failed account
+ * read is either refused with `sanity_check_failed` (the order might open a
+ * position) or turned into a warning (every leg closes), and its other hard
+ * blocks throw `sanity_check_failed` too.
  *
  * Returned through `sanitizedErrorResult`, never rethrown, because redaction is
  * deliberately not idempotent.
@@ -3183,6 +3305,39 @@ function protocolError(rpcCode: number, err: ToolError): Error {
   });
 }
 
+/** What `run()` talks to; each member defaults to the real one. For tests. */
+export interface RunIo {
+  stdin?: Readable;
+  stdout?: Writable;
+  process?: {
+    on(signal: ShutdownSignal, listener: () => void): unknown;
+    exit(code: number): void;
+  };
+}
+
+/**
+ * Resolve once everything written to `output` so far has been processed, or after
+ * `SHUTDOWN_FLUSH_MS` if it has not (a client that has stopped reading must not
+ * hold the exit). An empty write is queued behind the earlier ones, so its
+ * callback is the signal. Never rejects.
+ */
+async function flushWrites(output: Writable): Promise<void> {
+  if (output.destroyed || output.writableEnded) return;
+  await new Promise<void>((resolve) => {
+    const timer = setTimeout(resolve, SHUTDOWN_FLUSH_MS);
+    timer.unref();
+    const done = (): void => {
+      clearTimeout(timer);
+      resolve();
+    };
+    try {
+      output.write("", done);
+    } catch {
+      done();
+    }
+  });
+}
+
 export class TastytradeMCPServer {
   private server: Server;
   private client: TastytradeClient;
@@ -3209,6 +3364,24 @@ export class TastytradeMCPServer {
   private readonly accountScope: AccountScope;
   /** The largest read result returned, in compact-JSON bytes. Set once, at startup. */
   private readonly maxResultBytes: number;
+  /**
+   * The tool calls that have started and not finished. Closed by
+   * {@link beginShutdown}, after which `dispatchToolCall` refuses every new call.
+   */
+  private readonly inFlight = new InFlight();
+  /**
+   * The answers owed for admitted calls. A call stays counted in `inFlight` until
+   * its response has been written, not merely until its handler returned, so a
+   * drain that finishes cannot close the connection under an unsent result.
+   */
+  private readonly owedResponses = new OwedResponses();
+  /** Waits for what `run()` has written to its output to be accepted. Set by `run()`. */
+  private flushOutput: (() => Promise<void>) | undefined;
+  /**
+   * Set when shutdown begins. A submit still in its pre-submit checks reads it
+   * (see `assertCallerStillWaiting`) and is refused rather than sent.
+   */
+  private shuttingDown = false;
 
   /**
    * @param config      Explicit configuration. Omit to read the environment.
@@ -3626,17 +3799,25 @@ export class TastytradeMCPServer {
     // closes. It is the only way this server can learn that nobody is waiting
     // for the answer any more, and on a submit path that is the difference
     // between one order and two. See `assertCallerStillWaiting`.
-    // Preserve the pre-Zod-4 rejection before dispatch or any upstream request.
-    this.server.setRequestHandler(CallToolRequestSchema, (request, extra) => {
-      const args = request.params.arguments || {};
-      if (Object.hasOwn(args, "constructor")) {
-        throw new McpError(
-          ErrorCode.InvalidParams,
-          "Top-level constructor argument is forbidden.",
-        );
-      }
-      return this.dispatchToolCall(request.params.name, args, extra?.signal);
-    });
+    //
+    // The schema is the SDK's own with `arguments` passed through as received.
+    // Its parse drops a top-level `__proto__` key, which would hide it from the
+    // forbidden-key check. The SDK still validates the request against its own
+    // schema before this handler runs.
+    this.server.setRequestHandler(
+      CallToolRequestSchema.extend({
+        params: CallToolRequestSchema.shape.params
+          .omit({ arguments: true })
+          .loose(),
+      }),
+      (request, extra) =>
+        this.dispatchToolCall(
+          request.params.name,
+          request.params.arguments || {},
+          extra?.signal,
+          extra?.requestId,
+        ),
+    );
   }
 
   /**
@@ -3691,8 +3872,46 @@ export class TastytradeMCPServer {
    *
    *   annotation lookup → read-only gate → rate limit → argument-shape guard →
    *   account-scope gate → handleToolCall → structured-error adaptation.
+   *
+   * The shape guard includes the forbidden-key check.
+   *
+   * Admission comes before all of it. Once shutdown has begun a call is refused
+   * here, before any lookup, charge or account check, so a refused call costs
+   * nothing and sends nothing; a call already admitted runs to its end and is
+   * counted until it does.
    */
   private async dispatchToolCall(
+    name: string,
+    args: any,
+    signal?: AbortSignal,
+    requestId?: string | number,
+  ): Promise<any> {
+    // Listed by name in the shutdown log. Only a registered tool's own name goes in,
+    // never the caller's text, and never an argument.
+    const known = lookupRegistered(TOOL_ANNOTATIONS, name);
+    const release = this.inFlight.admit(
+      known
+        ? {
+            tool: name,
+            mayChangeAccount: accessClassFor(known) !== "read",
+          }
+        : { tool: UNRECOGNISED_TOOL, mayChangeAccount: false },
+    );
+    if (release === null) {
+      return sanitizedErrorResult(adaptError(toolError(shuttingDownRefusal())));
+    }
+    // The slot is handed to `owedResponses` when the call ends and released when the
+    // response has been written (see OwedResponses), unless the call throws before
+    // returning, in which case the SDK answers with an error and `sent` releases it.
+    try {
+      return await this.runToolCall(name, args, signal);
+    } finally {
+      this.owedResponses.hold(requestId, release, signal);
+    }
+  }
+
+  /** The pre-flight and dispatch for one admitted call. See {@link dispatchToolCall}. */
+  private async runToolCall(
     name: string,
     args: any,
     signal?: AbortSignal,
@@ -3753,6 +3972,19 @@ export class TastytradeMCPServer {
             `the call stack, so the call is refused before any work is done.`,
           retryable: false,
           hint: "Send the arguments this tool's inputSchema declares; the deepest legitimate shape is a complex order at about six levels.",
+        });
+      }
+      // Refused at every depth: nested keys are altered by the copy and merge paths.
+      const forbiddenKey = forbiddenArgumentKey(args);
+      if (forbiddenKey !== undefined) {
+        throw toolError({
+          code: "validation",
+          message:
+            `Arguments for "${name}" carry a forbidden key at ${forbiddenKey}. ` +
+            `No tool accepts a key named __proto__, constructor or prototype at any depth, ` +
+            `so the call is refused before any work is done.`,
+          retryable: false,
+          hint: "Remove that key and send only the fields this tool's inputSchema declares.",
         });
       }
       // The fifth step. Above the whole switch rather than in the 32 arms that
@@ -5146,14 +5378,16 @@ export class TastytradeMCPServer {
 
       case "tastytrade_place_order": {
         // Confirmation-token-bound dry-run-first flow.
-        //   1. consumeToken — throws confirmation_expired / dry_run_required
+        //   1. assertUsableLegQuantities — throws validation for an opening
+        //      leg with no quantity, before the token is spent.
+        //   2. consumeToken — throws confirmation_expired / dry_run_required
         //      / validation if the token is missing, expired, or bound to
         //      different args.
-        //   2. runSanityChecks — uses the dry-run result captured at issue
+        //   3. runSanityChecks — uses the dry-run result captured at issue
         //      time + live account state. Throws sanity_check_failed on
         //      hard blocks; returns soft warnings otherwise.
-        //   3. POST the live order.
-        //   4. Return PlacedOrderResponse + sanity_warnings.
+        //   4. POST the live order.
+        //   5. Return PlacedOrderResponse + sanity_warnings.
         const actionError = validateLegActions(args.legs);
         if (actionError) {
           return errorResult({
@@ -5166,6 +5400,7 @@ export class TastytradeMCPServer {
         const quantityError = validateLegQuantities(args.legs);
         if (quantityError) return legQuantityRefusal(quantityError);
         const orderBody = buildOrderBody(args);
+        assertUsableLegQuantities(orderBody);
         const tokenEntry = consumeToken(
           args.confirmation_token,
           "place_order",
@@ -5180,7 +5415,7 @@ export class TastytradeMCPServer {
           orderBody,
           tokenEntry.dryRunResult as any,
         );
-        assertCallerStillWaiting(signal, "the order");
+        assertCallerStillWaiting(signal, this.shuttingDown, "the order");
         const sent = await sendAfterTokenSpent(() =>
           this.client.placeOrder(args.account_number, orderBody),
         );
@@ -5377,7 +5612,7 @@ export class TastytradeMCPServer {
           args.account_number,
           tokenEntry.dryRunResult,
         );
-        assertCallerStillWaiting(signal, "the order edit");
+        assertCallerStillWaiting(signal, this.shuttingDown, "the order edit");
         const sent = await sendAfterTokenSpent(() =>
           this.client.editOrder(
             args.account_number,
@@ -5433,7 +5668,11 @@ export class TastytradeMCPServer {
           args.account_number,
           tokenEntry.dryRunResult,
         );
-        assertCallerStillWaiting(signal, "the order replacement");
+        assertCallerStillWaiting(
+          signal,
+          this.shuttingDown,
+          "the order replacement",
+        );
         const sent = await sendAfterTokenSpent(() =>
           this.client.replaceOrder(args.account_number, args.order_id, body),
         );
@@ -5545,6 +5784,7 @@ export class TastytradeMCPServer {
         const quantityError = validateComplexLegQuantities(args);
         if (quantityError) return legQuantityRefusal(quantityError);
         const body = buildComplexOrderBody(args);
+        assertUsableLegQuantities(body as OutboundOrderBody);
         const tokenEntry = consumeToken(
           args.confirmation_token,
           "place_complex_order",
@@ -5559,7 +5799,11 @@ export class TastytradeMCPServer {
           body as OutboundOrderBody,
           tokenEntry.dryRunResult as any,
         );
-        assertCallerStillWaiting(signal, "the complex order");
+        assertCallerStillWaiting(
+          signal,
+          this.shuttingDown,
+          "the complex order",
+        );
         const sent = await sendAfterTokenSpent(() =>
           this.client.placeComplexOrder(args.account_number, body),
         );
@@ -5649,7 +5893,11 @@ export class TastytradeMCPServer {
           args.account_number,
           tokenEntry.dryRunResult,
         );
-        assertCallerStillWaiting(signal, "the complex-order edit");
+        assertCallerStillWaiting(
+          signal,
+          this.shuttingDown,
+          "the complex-order edit",
+        );
         const sent = await sendAfterTokenSpent(() =>
           this.client.editComplexOrder(
             args.account_number,
@@ -6321,18 +6569,70 @@ export class TastytradeMCPServer {
    * origin only: `apiUrl` may carry credentials in its userinfo, which
    * `apiEndpointForDisplay` strips.
    *
-   * NOT DONE HERE, DELIBERATELY: there is no SIGTERM/SIGINT handler and no per-order
-   * audit line. A signal handler worth having must decide what to do about an
-   * in-flight write, and a per-order record must decide where it is written and what
-   * happens when that fails, on a server whose one output channel is reserved for the
-   * protocol. So there is no audit trail and no local record that any order was
-   * placed; reconstructing what this server did means reading the account. That is a
-   * real limitation, not an oversight.
+   * On SIGTERM or SIGINT the server stops starting tool calls, lets the ones already
+   * running finish (bounded, see `SHUTDOWN_DRAIN_MS`), closes the transport and
+   * exits; see src/shutdown.ts. The handlers are installed here, after `connect`,
+   * and not in `connect()`, which a test or an embedding host calls and which must
+   * not touch the process.
+   *
+   * NOT DONE HERE, DELIBERATELY: there is no per-order audit line. A per-order
+   * record must decide where it is written and what happens when that fails, on a
+   * server whose one output channel is reserved for the protocol. So there is no
+   * audit trail and no local record that any order was placed; reconstructing what
+   * this server did means reading the account. That is a real limitation, not an
+   * oversight.
+   *
+   * `io` replaces the streams and the process, for tests. Omit it in production.
    */
-  async run() {
-    const transport = new StdioServerTransport();
-    await this.server.connect(transport);
+  async run(io: RunIo = {}) {
+    const transport = new StdioServerTransport(io.stdin, io.stdout);
+    const output = io.stdout ?? process.stdout;
+    this.flushOutput = () => flushWrites(output);
+    await this.connect(transport);
     console.error(startupBanner(this.apiEndpointLabel, this.readOnlyMode));
+    const proc = io.process ?? {
+      on: (signal: ShutdownSignal, listener: () => void) =>
+        process.on(signal, listener),
+      exit: (code: number) => process.exit(code),
+    };
+    installShutdownHandlers(this, {
+      on: (signal, listener) => proc.on(signal, listener),
+      exit: (code) => proc.exit(code),
+      log: (line) => console.error(line),
+    });
+  }
+
+  /** Tool calls started and not yet finished. */
+  get running(): number {
+    return this.inFlight.running;
+  }
+
+  /** The same calls, by tool, for the log when the drain bound is reached. */
+  get runningCalls(): readonly RunningCall[] {
+    return this.inFlight.calls;
+  }
+
+  /**
+   * Stop starting tool calls, refuse any submit not yet sent, and wait up to `ms`
+   * for the calls already running. A request already on the wire is not
+   * interrupted: cutting it off would leave its outcome unknown.
+   */
+  beginShutdown(ms: number): Promise<DrainOutcome> {
+    this.shuttingDown = true;
+    return this.inFlight.drain(ms);
+  }
+
+  /**
+   * Close the protocol connection, after what has been written has been accepted by
+   * the output. By now every drained call's response has been passed to the
+   * transport (see {@link OwedResponses}); this covers the output still holding it.
+   */
+  async close(): Promise<void> {
+    try {
+      await this.flushOutput?.();
+    } finally {
+      await this.server.close();
+    }
   }
 
   /**
@@ -6345,6 +6645,17 @@ export class TastytradeMCPServer {
    * handlers rather than by reaching past them.
    */
   async connect(transport: Transport): Promise<void> {
+    // Tell `owedResponses` when each message has been written. The SDK gives a
+    // handler no hook for "my result has been sent", and a drain must not close
+    // the connection before it has.
+    const send = transport.send.bind(transport);
+    transport.send = async (message, options) => {
+      try {
+        await send(message, options);
+      } finally {
+        this.owedResponses.sent(message);
+      }
+    };
     await this.server.connect(transport);
   }
 }
