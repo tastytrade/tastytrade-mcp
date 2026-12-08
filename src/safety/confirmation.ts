@@ -32,6 +32,7 @@
  */
 
 import { createHash, randomUUID } from "node:crypto";
+import { boundedText } from "./bounded-text.js";
 import { monotonicNow } from "./clock.js";
 import { toolError } from "./errors.js";
 
@@ -109,6 +110,12 @@ export interface ConfirmationToken {
   argsHash: string;
   /** sha256 of the normalised (method, path) this token authorises. */
   targetHash: string;
+  /**
+   * The account the token is bound to, from the `account_number` of the args it
+   * was issued for (see {@link accountOf}). Kept when the token is retired, so a
+   * later call presenting it on another account is sent to the right one.
+   */
+  account: string | undefined;
 }
 
 const tokens = new Map<string, ConfirmationToken>();
@@ -125,6 +132,13 @@ interface RetiredToken {
   reason: RetiredReason;
   /** The action of the call that used or was refused the token. */
   action: string;
+  /**
+   * The account the token was bound to. For a used token this is the account
+   * the earlier call sent its request to, which a later call presenting the
+   * token need not name: an agent told to check "this account" would read the
+   * wrong one, find nothing, and could place the order a second time.
+   */
+  account: string | undefined;
   retiredAtMono: number;
 }
 
@@ -138,13 +152,43 @@ export const RETIRED_MAX = 10_000;
 
 const retired = new Map<string, RetiredToken>();
 
+/**
+ * Longest account number kept with a token. The same bound the account gate
+ * puts on an account number it echoes; a real one is far shorter. A longer
+ * value is not kept, so the retired store's size per entry stays fixed, and a
+ * refusal for that token names no account rather than a clipped one.
+ */
+const MAX_KEPT_ACCOUNT_CHARS = 64;
+
+/**
+ * The account an args bag names, or undefined when it names none this module
+ * can keep.
+ *
+ * Every gated tool binds its token to args carrying `account_number`, the name
+ * the account gate in src/safety/account-scope.ts checks, and that gate has
+ * already held it to a string the credential holds by the time a token is
+ * issued or consumed. Read here rather than passed separately because the args
+ * ARE the binding: a token consumed with args whose hash matches was consumed
+ * on the account it was issued for.
+ */
+function accountOf(args: unknown): string | undefined {
+  if (args === null || typeof args !== "object") return undefined;
+  const value = (args as { account_number?: unknown }).account_number;
+  return typeof value === "string" &&
+    value.length > 0 &&
+    value.length <= MAX_KEPT_ACCOUNT_CHARS
+    ? value
+    : undefined;
+}
+
 function retire(
   token: string,
   reason: RetiredReason,
   action: string,
+  account: string | undefined,
   nowMono: number,
 ): void {
-  retired.set(token, { reason, action, retiredAtMono: nowMono });
+  retired.set(token, { reason, action, account, retiredAtMono: nowMono });
   while (retired.size > RETIRED_MAX) {
     const oldest = retired.keys().next().value;
     if (oldest === undefined) break;
@@ -205,7 +249,7 @@ function sweep(nowMono: number, nowWall: number) {
   for (const [k, v] of tokens) {
     if (isExpired(v, nowMono, nowWall)) {
       tokens.delete(k);
-      retire(k, "expired", v.action, nowMono);
+      retire(k, "expired", v.action, v.account, nowMono);
     }
   }
   // Oldest first, because entries are added in time order, so the first one
@@ -238,6 +282,7 @@ export function issueToken(
     expiresAtWall: nowWall + TTL_MS,
     argsHash: sha256(canonicalize(args)),
     targetHash: targetHashOf(authorisation.submit),
+    account: accountOf(args),
   };
   tokens.set(entry.token, entry);
   return entry;
@@ -323,6 +368,14 @@ function lookFor(action: string): string {
 }
 
 /**
+ * An account number as a refusal shows it: in full, as the account gate and
+ * the account tools show it, with invisible and bidi codepoints stripped.
+ */
+function shownAccount(account: string): string {
+  return boundedText(account, { maxChars: MAX_KEPT_ACCOUNT_CHARS });
+}
+
+/**
  * The refusal for a token with no live entry, worded from what the store knows.
  *
  * Only a "used" token, or one the store has no record of, can stand for a
@@ -330,8 +383,18 @@ function lookFor(action: string): string {
  * response. Those two say to read live orders before any new dry-run, because a
  * new token and submit would send the request a second time. Expired, refused
  * and omitted tokens say that nothing was sent with them, which is true.
+ *
+ * The live orders to read are those of the account the earlier call used, which
+ * need not be `account`, the one this call names. A used token's record keeps
+ * that account and the refusal names it, and says so when it differs. For a
+ * token the store has no record of, it can only say "the account you used it
+ * on".
  */
-function noLiveTokenRefusal(presented: unknown, action: string) {
+function noLiveTokenRefusal(
+  presented: unknown,
+  action: string,
+  account: string | undefined,
+) {
   const redo =
     `Call ${dryRunToolFor(action)} with the exact args you intend to submit, ` +
     "and pass the confirmation_token it returns. A token is single-use and lives 60 seconds.";
@@ -347,15 +410,31 @@ function noLiveTokenRefusal(presented: unknown, action: string) {
   const record =
     typeof presented === "string" ? retired.get(presented) : undefined;
   if (record?.reason === "used") {
+    const usedOn =
+      record.account === undefined ? undefined : shownAccount(record.account);
+    const elsewhere =
+      usedOn !== undefined &&
+      account !== undefined &&
+      record.account !== account;
+    const where =
+      usedOn === undefined
+        ? "the account that call used"
+        : elsewhere
+          ? `account ${usedOn}, not ${shownAccount(account)},`
+          : `account ${usedOn}`;
     return toolError({
       code: "dry_run_required",
       message:
-        `${prefix}an earlier tastytrade_${record.action} call already used this one. ` +
-        "That call passed the token check, so unless it returned an error saying " +
+        `${prefix}an earlier tastytrade_${record.action} call already used this one` +
+        (usedOn === undefined ? "." : `, on account ${usedOn}.`) +
+        (elsewhere
+          ? ` This call names a different account, ${shownAccount(account)}.`
+          : "") +
+        " That call passed the token check, so unless it returned an error saying " +
         `nothing was sent, ${mayHaveDone(record.action)}. Do not dry-run again yet.`,
       retryable: false,
       hint:
-        `First read ${liveReadFor(record.action)} for this account and ` +
+        `First read ${liveReadFor(record.action)} for ${where} and ` +
         `${lookFor(record.action)}. A read taken straight after the submit can miss ` +
         "an order the broker is still accepting, so read again a little later " +
         "before you decide the earlier call did nothing. Only if it did nothing, " +
@@ -392,8 +471,9 @@ function noLiveTokenRefusal(presented: unknown, action: string) {
     retryable: false,
     hint:
       `If you already submitted with this token, ${mayHaveDone(action)}: read ` +
-      `${liveReadFor(action)} for this account first and ${lookFor(action)}, and ` +
-      `dry-run again only if the earlier call did nothing. Otherwise: ${redo}`,
+      `${liveReadFor(action)} first for the account you used it on, which may not ` +
+      `be the account this call names, and ${lookFor(action)}, and dry-run again ` +
+      `only if the earlier call did nothing. Otherwise: ${redo}`,
   });
 }
 
@@ -432,10 +512,10 @@ export function consumeToken(
   sweep(nowMono, nowWall);
 
   const entry = tokens.get(token);
-  if (!entry) throw noLiveTokenRefusal(token, action);
+  if (!entry) throw noLiveTokenRefusal(token, action, accountOf(args));
   if (entry.action !== action) {
     tokens.delete(token);
-    retire(token, "refused", action, nowMono);
+    retire(token, "refused", action, entry.account, nowMono);
     // Deliberately NOT `validation`. A wrong-action token is not a malformed
     // argument, and `validation` is what an agent also gets for a bad leg
     // action, a bad quantity and a dozen schema failures — all of which it
@@ -455,7 +535,7 @@ export function consumeToken(
   }
   if (entry.argsHash !== sha256(canonicalize(args))) {
     tokens.delete(token);
-    retire(token, "refused", action, nowMono);
+    retire(token, "refused", action, entry.account, nowMono);
     throw toolError({
       code: "confirmation_expired",
       message:
@@ -466,7 +546,7 @@ export function consumeToken(
   }
   if (entry.targetHash !== targetHashOf(submit)) {
     tokens.delete(token);
-    retire(token, "refused", action, nowMono);
+    retire(token, "refused", action, entry.account, nowMono);
     throw toolError({
       code: "confirmation_expired",
       message:
@@ -477,7 +557,9 @@ export function consumeToken(
     });
   }
   tokens.delete(token);
-  retire(token, "used", action, nowMono);
+  // `entry.account`, the account the token was issued for. The args hash just
+  // matched, so it is also the account this call's request goes to.
+  retire(token, "used", action, entry.account, nowMono);
   return entry;
 }
 

@@ -1547,9 +1547,12 @@ describe("single order: external_identifier", () => {
     expect(err.code).toBe("dry_run_required");
     expect(err.retryable).toBe(false);
     expect(err.message).toContain("the order may already have been placed");
-    expect(hint).toMatch(
-      /^First read tastytrade_get_live_orders for this account and look for the order, by the external_identifier you sent/,
-    );
+    expect(err.message).toContain(`already used this one, on account ${ACCT}.`);
+    expect(
+      hint.startsWith(
+        `First read tastytrade_get_live_orders for account ${ACCT} and look for the order, by the external_identifier you sent`,
+      ),
+    ).toBe(true);
     expect(hint.indexOf("tastytrade_get_live_orders")).toBeLessThan(
       hint.indexOf("tastytrade_dry_run_order"),
     );

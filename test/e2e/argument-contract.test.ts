@@ -1,8 +1,8 @@
 /**
  * The argument checks made before anything is sent, the advice after a cancel
  * whose outcome is unknown, and what a token says when it is presented again
- * after its call was refused before sending. "Nothing sent" means the call left
- * `h.requests` unchanged.
+ * after its call was refused before sending, or on a different account from the
+ * one it was used on. "Nothing sent" means the call left `h.requests` unchanged.
  */
 import { describe, it, expect, beforeEach, afterEach } from "@jest/globals";
 import { createHarness, callOk } from "./harness.js";
@@ -569,5 +569,56 @@ describe("a token presented again after its call was refused before sending", ()
     expect(first?.message).toContain("The confirmation token was spent");
     const again = (await place(token)).error;
     expect(again?.message).toContain("the order may already have been placed");
+  });
+});
+
+/** A second account the harness credential holds. */
+const OTHER = "5WX00002";
+
+describe("a used token presented again on another account", () => {
+  const onOther = (token: string) => place(token, { account_number: OTHER });
+
+  it("names the account the earlier call used, and sends nothing", async () => {
+    h = await createHarness({ routes: placeRoutes() });
+    const token = await dryRunToken();
+    expect((await place(token)).error).toBeUndefined();
+    expect(livePosts()).toHaveLength(1);
+
+    const { error, sent } = await onOther(token);
+    expect(error?.code).toBe("dry_run_required");
+    expect(error?.message).toContain(
+      `already used this one, on account ${ACCT}. This call names a different account, ${OTHER}.`,
+    );
+    expect(error?.message).toContain("the order may already have been placed");
+    expect(
+      (error?.hint ?? "").startsWith(
+        `First read tastytrade_get_live_orders for account ${ACCT}, not ${OTHER}, and look for the order`,
+      ),
+    ).toBe(true);
+    expect(`${error?.message} ${error?.hint}`).not.toContain("this account");
+    expect(sent).toEqual([]);
+  });
+
+  it("names the account the earlier call used after an unknown outcome", async () => {
+    h = await createHarness({
+      routes: placeRoutes({ submit: { networkError: "ECONNABORTED" } }),
+    });
+    const token = await dryRunToken();
+    expect((await place(token)).error?.message).toMatch(/outcome is UNKNOWN/);
+
+    const { error, sent } = await onOther(token);
+    expect(error?.message).toContain(`on account ${ACCT}.`);
+    expect(error?.hint).toContain(`for account ${ACCT}, not ${OTHER},`);
+    expect(sent).toEqual([]);
+  });
+
+  it("names no account for a token refused before anything was sent", async () => {
+    h = await createHarness({ routes: placeRoutes({ frozen: true }) });
+    const token = await dryRunToken();
+    expect((await place(token)).error?.code).toBe("sanity_check_failed");
+
+    const { error, sent } = await onOther(token);
+    expect(error?.message).toBe(REFUSED_AGAIN);
+    expect(sent).toEqual([]);
   });
 });
