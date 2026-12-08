@@ -665,7 +665,7 @@ describe("the refusal for a token that is no longer live", () => {
     expect(refusal.message).toContain("the order may already have been placed");
     expect(refusal.message).toContain("Do not dry-run again yet.");
     expect(hint).toMatch(
-      /^First read tastytrade_get_live_orders for this account and look for the order, by the external_identifier you sent if you sent one\./,
+      /^First read tastytrade_get_live_orders for account 5WX34382 and look for the order, by the external_identifier you sent if you sent one\./,
     );
     expect(hint).toContain("read again a little later");
     expect(hint).toContain("not an idempotency key");
@@ -784,8 +784,9 @@ describe("the refusal for a token that is no longer live", () => {
     expect(refusal.message).toContain("this server has no record of it");
     expect(refusal.message).toContain("forgotten when the server restarts");
     expect(hint).toMatch(
-      /^If you already submitted with this token, the order may already have been placed: read tastytrade_get_live_orders for this account first/,
+      /^If you already submitted with this token, the order may already have been placed: read tastytrade_get_live_orders first for the account you used it on, which may not be the account this call names, and look for the order/,
     );
+    expect(prose(refusal)).not.toContain("this account");
     expect(hint.indexOf("tastytrade_get_live_orders")).toBeLessThan(
       hint.indexOf("tastytrade_dry_run_order"),
     );
@@ -868,6 +869,177 @@ describe("the refusal for a token that is no longer live", () => {
       expect(refusedAgain(token).message).toContain("no record of it");
     } finally {
       jest.useRealTimers();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Which account a refusal sends the caller to.
+//
+// A token is bound to the account of the args it was issued for, and a later
+// call presenting it may name another. The earlier call's order, if any, is on
+// the token's account, so that is the one a used token's refusal must name. An
+// agent told to read "this account" reads the wrong one, finds nothing, and can
+// dry-run and place the order a second time.
+// ---------------------------------------------------------------------------
+
+describe("the account a refusal names for a token that is no longer live", () => {
+  const A = ARGS.account_number;
+  const B = LIVE_ARGS.account_number;
+  const ON_B = { ...ARGS, account_number: B };
+  const prose = (e: ToolError) => `${e.message} ${e.hint ?? ""}`;
+  const presentedOn = (token: string, args: unknown, action = "place_order") =>
+    refusalOf(() => consumeToken(token, action, args, BOUND_TARGETS.submit));
+  const spentOn = (args: unknown, action = "place_order") => {
+    const issued = issueToken(action, {}, args, BOUND_TARGETS);
+    consumeToken(issued.token, action, args, BOUND_TARGETS.submit);
+    return issued.token;
+  };
+
+  it("names the account a used token was spent on, when a call on another account presents it", () => {
+    const refusal = presentedOn(spentOn(ARGS), ON_B);
+    const hint = refusal.hint ?? "";
+    expect(refusal.code).toBe("dry_run_required");
+    expect(refusal.retryable).toBe(false);
+    expect(refusal.message).toContain(
+      `an earlier tastytrade_place_order call already used this one, on account ${A}. ` +
+        `This call names a different account, ${B}. That call passed the token check`,
+    );
+    expect(refusal.message).toContain("Do not dry-run again yet.");
+    expect(
+      hint.startsWith(
+        `First read tastytrade_get_live_orders for account ${A}, not ${B}, and look for the order`,
+      ),
+    ).toBe(true);
+    expect(hint).not.toContain(`for account ${B}`);
+    expect(prose(refusal)).not.toContain("this account");
+  });
+
+  it("names the same account, with no contrast, when a call on that account presents it", () => {
+    const refusal = presentedOn(spentOn(ARGS), ARGS);
+    expect(refusal.message).toContain(
+      `already used this one, on account ${A}. That call passed`,
+    );
+    expect(
+      (refusal.hint ?? "").startsWith(
+        `First read tastytrade_get_live_orders for account ${A} and `,
+      ),
+    ).toBe(true);
+    expect(prose(refusal)).not.toMatch(/different account|, not /);
+  });
+
+  it("names the spent-on account with no contrast when the presenting call names none", () => {
+    const refusal = presentedOn(spentOn(ARGS), { body: ARGS.body });
+    expect(refusal.message).toContain(`on account ${A}. That call passed`);
+    expect(
+      (refusal.hint ?? "").startsWith(
+        `First read tastytrade_get_live_orders for account ${A} and `,
+      ),
+    ).toBe(true);
+  });
+
+  it.each([
+    ["place_complex_order", "tastytrade_get_live_complex_orders"],
+    ["replace_order", "tastytrade_get_live_orders"],
+    ["edit_order", "tastytrade_get_live_orders"],
+    ["edit_complex_order", "tastytrade_get_live_complex_orders"],
+  ])(
+    "names the spent-on account for a used %s token presented on another account",
+    (action, liveRead) => {
+      const refusal = presentedOn(spentOn(ARGS, action), ON_B, action);
+      expect(refusal.message).toContain(
+        `tastytrade_${action} call already used this one, on account ${A}. ` +
+          `This call names a different account, ${B}.`,
+      );
+      expect(
+        (refusal.hint ?? "").startsWith(
+          `First read ${liveRead} for account ${A}, not ${B}, and `,
+        ),
+      ).toBe(true);
+    },
+  );
+
+  it("names the earlier call's account and action when another account presents it for another action", () => {
+    const refusal = presentedOn(spentOn(ARGS), ON_B, "replace_order");
+    expect(refusal.message).toContain(
+      `an earlier tastytrade_place_order call already used this one, on account ${A}.`,
+    );
+    expect(refusal.hint).toContain(`for account ${A}, not ${B},`);
+    expect(refusal.hint).toContain("call tastytrade_dry_run_replace_order ");
+  });
+
+  it("says 'the account that call used' when the token's args named no account it keeps", () => {
+    const unkept: unknown[] = [
+      { body: ARGS.body },
+      { ...ARGS, account_number: 42 },
+      { ...ARGS, account_number: "" },
+      { ...ARGS, account_number: "5".repeat(65) },
+    ];
+    for (const args of unkept) {
+      const refusal = presentedOn(spentOn(args), ON_B);
+      expect(refusal.message).toContain(
+        "already used this one. That call passed",
+      );
+      expect(
+        (refusal.hint ?? "").startsWith(
+          "First read tastytrade_get_live_orders for the account that call used and ",
+        ),
+      ).toBe(true);
+      expect(prose(refusal)).not.toContain(B);
+    }
+    // The bound from the other side: 64 characters is kept and named.
+    const longest = "5".repeat(64);
+    expect(
+      presentedOn(spentOn({ ...ARGS, account_number: longest }), ON_B).message,
+    ).toContain(`on account ${longest}. This call names a different account`);
+  });
+
+  it("names no account for a token nothing was sent with, whichever account presents it", () => {
+    jest.useFakeTimers();
+    try {
+      const burnedBy = (burn: (t: string) => unknown) => {
+        const t = issueToken("place_order", {}, ARGS, BOUND_TARGETS).token;
+        refusalOf(() => burn(t));
+        return t;
+      };
+      const refused = [
+        burnedBy((t) =>
+          consumeToken(t, "place_order", LIVE_ARGS, BOUND_TARGETS.submit),
+        ),
+        burnedBy((t) =>
+          consumeToken(t, "edit_order", ARGS, BOUND_TARGETS.submit),
+        ),
+        burnedBy((t) =>
+          consumeToken(t, "place_order", ARGS, { method: "PUT", path: "/x" }),
+        ),
+      ];
+      const unsent = spentOn(ARGS);
+      markTokenUnsent(unsent);
+      const expired = issueToken("place_order", {}, ARGS, BOUND_TARGETS).token;
+      jest.advanceTimersByTime(60_001);
+
+      for (const token of [...refused, unsent, expired]) {
+        for (const args of [ARGS, ON_B]) {
+          const refusal = presentedOn(token, args);
+          expect(refusal.code).toBe("dry_run_required");
+          expect(refusal.message).toMatch(/nothing was submitted with it\.$/);
+          expect(prose(refusal)).not.toMatch(
+            /5WX|live_orders|this account|may already have been/,
+          );
+        }
+      }
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it("says 'the account you used it on' for an unknown token, whichever account presents it", () => {
+    for (const args of [ARGS, ON_B]) {
+      const refusal = presentedOn("never-issued", args);
+      expect(refusal.hint).toContain(
+        "read tastytrade_get_live_orders first for the account you used it on, which may not be the account this call names,",
+      );
+      expect(prose(refusal)).not.toMatch(/5WX|this account/);
     }
   });
 });
