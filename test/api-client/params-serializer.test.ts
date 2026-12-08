@@ -75,11 +75,13 @@ function createRecorder() {
       query,
       hadSerializer: typeof serializer === "function",
     });
-    // The live-order reads accept a page only through its pagination block,
+    // The order-list reads accept a page only through its pagination block,
     // which the API sends with every page, an empty list's included.
-    const liveOrders = (config.url ?? "").endsWith("/orders/live");
+    const orderList = /\/(orders|orders\/live|complex-orders)$/.test(
+      config.url ?? "",
+    );
     return Promise.resolve({
-      data: liveOrders
+      data: orderList
         ? {
             data: { items: [] },
             pagination: { "total-items": 0, "total-pages": 0 },
@@ -318,7 +320,7 @@ const PINNED: ReadonlyArray<
         "status[]": ["Filled"],
         "start-date": "2026-08-01",
       }),
-    "status%5B%5D=Filled&start-date=2026-08-01",
+    "status%5B%5D=Filled&start-date=2026-08-01&per-page=200&page-offset=0",
   ],
   [
     "getCustomerLiveOrders",

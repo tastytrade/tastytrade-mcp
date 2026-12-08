@@ -344,7 +344,8 @@ The reason this project exists. In order of how much they protect you:
    tastytrade does not deduplicate orders, so a fresh dry-run and place submits a
    second order. Pass a unique `external_identifier` with each intended single
    order, so an order whose outcome is unknown can be found again before anything
-   is resubmitted.
+   is resubmitted. The order searches read every page unless asked for one, and a
+   single page says whether it is the whole result.
 2. **Pre-submit sanity checks.** Per-leg quantities against the account's own
    published order-size ceilings, a notional cap on buying-power impact, and a
    refusal to send orders into frozen or closing-only accounts. Every result

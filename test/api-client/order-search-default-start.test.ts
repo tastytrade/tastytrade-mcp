@@ -34,7 +34,10 @@ function recordingClient(): {
   const adapter: HttpAdapter = (config) => {
     seen.push(config);
     return Promise.resolve({
-      data: { data: { items: [] } },
+      data: {
+        data: { items: [] },
+        pagination: { "total-items": 0, "total-pages": 0 },
+      },
       status: 200,
       statusText: "200",
       headers: {},
@@ -48,8 +51,19 @@ function recordingClient(): {
   return { client, seen };
 }
 
+/**
+ * The params of one search request. A search with no page_offset or per_page
+ * reads every page, so each request here is page 0 at per-page 200: that is
+ * checked, and the rest is returned for the test to compare.
+ */
 function params(config: InternalAxiosRequestConfig): Record<string, unknown> {
-  return (config.params ?? {}) as Record<string, unknown>;
+  const {
+    "per-page": perPage,
+    "page-offset": pageOffset,
+    ...rest
+  } = (config.params ?? {}) as Record<string, unknown>;
+  expect({ perPage, pageOffset }).toEqual({ perPage: 200, pageOffset: 0 });
+  return rest;
 }
 
 const NOW = Date.parse("2026-03-15T12:00:00.000Z");

@@ -187,6 +187,22 @@ function sanityRoutes(): Route[] {
 // Order search & read
 // ---------------------------------------------------------------------------
 
+/** A route answering `path` with `fixture` and a pagination block. */
+function pagedRoute(
+  path: string,
+  fixture: { items: unknown[] },
+  pagination: Record<string, unknown> = {
+    "total-items": fixture.items.length,
+    "total-pages": fixture.items.length === 0 ? 0 : 1,
+  },
+): Route {
+  return {
+    matcher: path,
+    method: "GET",
+    reply: { raw: true, data: { data: fixture, pagination } },
+  };
+}
+
 describe("order search: tastytrade_search_orders / tastytrade_get_orders", () => {
   const fixture = loadFixture("tastytrade_search_orders") as {
     items: Array<Record<string, unknown>>;
@@ -195,11 +211,12 @@ describe("order search: tastytrade_search_orders / tastytrade_get_orders", () =>
   it("GETs /accounts/{n}/orders and kebab-cases the whole filter set", async () => {
     h = await createHarness({
       routes: [
-        {
-          matcher: `/accounts/${ACCT}/orders`,
-          method: "GET",
-          reply: { data: fixture },
-        },
+        pagedRoute(`/accounts/${ACCT}/orders`, fixture, {
+          "total-items": 100,
+          "total-pages": 4,
+          "per-page": 25,
+          "page-offset": 1,
+        }),
       ],
     });
 
@@ -216,7 +233,7 @@ describe("order search: tastytrade_search_orders / tastytrade_get_orders", () =>
       sort: "Asc",
       page_offset: 1,
       per_page: 25,
-    })) as Array<Record<string, unknown>>;
+    })) as { items: Array<Record<string, unknown>> };
 
     const req = requestFor(h, "GET", `/accounts/${ACCT}/orders`);
     // account_number is a path segment, so it must NOT also appear as a query
@@ -238,22 +255,24 @@ describe("order search: tastytrade_search_orders / tastytrade_get_orders", () =>
     expectKebabOnly(req);
     expect(req.body).toBeUndefined();
 
-    // Unwrapped to .data.data.items — the bare array, not the {items:…}
-    // envelope, which `toEqual` against the array already rejects.
-    expect(result).toEqual(fixture.items);
-    expect(result[0]).toHaveProperty("account-number");
+    // One page was asked for: .data.data.items under `items`, with the
+    // block's totals beside it and nothing else of the envelope.
+    expect(result).toEqual({
+      items: fixture.items,
+      complete: false,
+      total_items: 100,
+      total_pages: 4,
+      page_offset: 1,
+      per_page: 25,
+      next_page_offset: 2,
+    });
+    expect(result.items[0]).toHaveProperty("account-number");
   });
 
   it("treats tastytrade_get_orders as a byte-identical deprecated alias", async () => {
     jest.spyOn(Date, "now").mockReturnValue(PINNED_NOW);
     h = await createHarness({
-      routes: [
-        {
-          matcher: `/accounts/${ACCT}/orders`,
-          method: "GET",
-          reply: { data: fixture },
-        },
-      ],
+      routes: [pagedRoute(`/accounts/${ACCT}/orders`, fixture)],
     });
 
     const args = { account_number: ACCT, status: ["Filled"], per_page: 5 };
@@ -273,24 +292,83 @@ describe("order search: tastytrade_search_orders / tastytrade_get_orders", () =>
     expect(viaAlias).toEqual(viaSearch);
   });
 
-  it("adds only the default start-date when only the account is given", async () => {
+  it("adds only the default start-date, and reads every page, when only the account is given", async () => {
     jest.spyOn(Date, "now").mockReturnValue(PINNED_NOW);
+    h = await createHarness({
+      routes: [pagedRoute(`/accounts/${ACCT}/orders`, { items: [] })],
+    });
+
+    expect(
+      await callOk(h, "tastytrade_get_orders", { account_number: ACCT }),
+    ).toEqual({ items: [], complete: true, total_items: 0 });
+    expect(requestFor(h, "GET", `/accounts/${ACCT}/orders`).params).toEqual({
+      "start-date": DEFAULT_START_DATE,
+      "per-page": 200,
+      "page-offset": 0,
+    });
+  });
+
+  it("answers both modes in the shape its outputSchema advertises", async () => {
+    // 250 orders, two pages at 200: every page read, then page 1 alone.
+    const orders = Array.from({ length: 250 }, (_, i) => ({
+      ...fixture.items[0],
+      id: i + 1,
+    }));
     h = await createHarness({
       routes: [
         {
           matcher: `/accounts/${ACCT}/orders`,
           method: "GET",
-          reply: { data: { items: [] } },
+          reply: (req) => {
+            const offset = Number(req.params["page-offset"] ?? 0);
+            return {
+              raw: true,
+              data: {
+                data: { items: orders.slice(offset * 200, offset * 200 + 200) },
+                pagination: {
+                  "total-items": 250,
+                  "total-pages": 2,
+                  "per-page": 200,
+                  "page-offset": offset,
+                },
+              },
+            };
+          },
         },
       ],
     });
-
-    expect(
-      await callOk(h, "tastytrade_get_orders", { account_number: ACCT }),
-    ).toEqual([]);
-    expect(requestFor(h, "GET", `/accounts/${ACCT}/orders`).params).toEqual({
-      "start-date": DEFAULT_START_DATE,
-    });
+    // Listing the tools compiles the client's output validators, so a result
+    // that does not match its outputSchema makes callTool throw.
+    await h.client.listTools();
+    const cases: Array<[Record<string, unknown>, Record<string, unknown>]> = [
+      [{}, { items: orders, complete: true, total_items: 250 }],
+      [
+        { page_offset: 1, per_page: 200 },
+        {
+          items: orders.slice(200),
+          complete: false,
+          total_items: 250,
+          total_pages: 2,
+          page_offset: 1,
+          per_page: 200,
+          next_page_offset: null,
+        },
+      ],
+    ];
+    for (const [args, expected] of cases) {
+      const res = (await h.client.callTool({
+        name: "tastytrade_search_orders",
+        arguments: { account_number: ACCT, start_date: "2026-01-01", ...args },
+      })) as {
+        isError?: boolean;
+        structuredContent?: unknown;
+        content: Array<{ text: string }>;
+      };
+      expect(res.isError).toBeFalsy();
+      expect(res.structuredContent).toEqual(expected);
+      expect(JSON.parse(res.content[0].text)).toEqual(expected);
+    }
+    expect(trace(h)).toHaveLength(3);
   });
 });
 
@@ -366,13 +444,7 @@ describe("customer-level order tools", () => {
     };
 
     h = await createHarness({
-      routes: [
-        {
-          matcher: "/customers/me/orders",
-          method: "GET",
-          reply: { data: fixture },
-        },
-      ],
+      routes: [pagedRoute("/customers/me/orders", fixture)],
     });
 
     const result = await callOk(h, "tastytrade_search_customer_orders", {
@@ -394,20 +466,22 @@ describe("customer-level order tools", () => {
       "start-date": DEFAULT_START_DATE,
     });
     expectKebabOnly(req);
-    expect(result).toEqual(fixture.items);
+    expect(result).toEqual({
+      items: fixture.items,
+      complete: true,
+      total_items: fixture.items.length,
+      total_pages: 1,
+      page_offset: 0,
+      per_page: 10,
+      next_page_offset: null,
+    });
   });
 
   // Was "defaults customer_id to 'me'". It is pinned
   // now, not defaulted: a default is a value a caller can replace.
   it("search_customer_orders always addresses the authenticated customer", async () => {
     h = await createHarness({
-      routes: [
-        {
-          matcher: "/customers/me/orders",
-          method: "GET",
-          reply: { data: { items: [] } },
-        },
-      ],
+      routes: [pagedRoute("/customers/me/orders", { items: [] })],
     });
 
     await callOk(h, "tastytrade_search_customer_orders", {
@@ -415,7 +489,11 @@ describe("customer-level order tools", () => {
     });
 
     expect(trace(h)).toEqual(["GET /customers/me/orders"]);
-    expect(h.lastRequest()?.params).toEqual({ "start-date": "2026-06-01" });
+    expect(h.lastRequest()?.params).toEqual({
+      "start-date": "2026-06-01",
+      "per-page": 200,
+      "page-offset": 0,
+    });
   });
 
   // This test would route `/customers/12345/orders/live`
@@ -1597,15 +1675,13 @@ describe("complex order reads", () => {
       "complex-order": Record<string, unknown>;
     }
   )["complex-order"];
+  // A listed complex order carries its id; the dry-run's has none yet.
+  const LISTED = { id: Number(COMPLEX_ID), ...COMPLEX_ORDER };
 
   it("get_complex_orders GETs /accounts/{n}/complex-orders with kebab pagination", async () => {
     h = await createHarness({
       routes: [
-        {
-          matcher: `/accounts/${ACCT}/complex-orders`,
-          method: "GET",
-          reply: { data: { items: [COMPLEX_ORDER] } },
-        },
+        pagedRoute(`/accounts/${ACCT}/complex-orders`, { items: [LISTED] }),
       ],
     });
 
@@ -1618,7 +1694,15 @@ describe("complex order reads", () => {
     const req = requestFor(h, "GET", `/accounts/${ACCT}/complex-orders`);
     expect(req.params).toEqual({ "page-offset": 0, "per-page": 50 });
     expectKebabOnly(req);
-    expect(result).toEqual([COMPLEX_ORDER]);
+    expect(result).toEqual({
+      items: [LISTED],
+      complete: true,
+      total_items: 1,
+      total_pages: 1,
+      page_offset: 0,
+      per_page: 50,
+      next_page_offset: null,
+    });
   });
 
   it("get_live_complex_orders GETs /accounts/{n}/complex-orders/live", async () => {
@@ -1627,7 +1711,7 @@ describe("complex order reads", () => {
         {
           matcher: `/accounts/${ACCT}/complex-orders/live`,
           method: "GET",
-          reply: { data: { items: [COMPLEX_ORDER] } },
+          reply: { data: { items: [LISTED] } },
         },
       ],
     });
@@ -1638,7 +1722,7 @@ describe("complex order reads", () => {
 
     expect(trace(h)).toEqual([`GET /accounts/${ACCT}/complex-orders/live`]);
     expect(h.lastRequest()?.params).toEqual({});
-    expect(result).toEqual([COMPLEX_ORDER]);
+    expect(result).toEqual([LISTED]);
   });
 
   it("get_complex_order GETs /accounts/{n}/complex-orders/{id} and unwraps to the object", async () => {

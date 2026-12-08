@@ -44,6 +44,45 @@ export interface ToolMeta {
   additionalProperties?: boolean;
 }
 
+/**
+ * What the order searches and the complex-order list return next to `items`:
+ * whether the list is complete and, for one page, the totals that say so.
+ */
+const ORDER_LIST_PAGING_PROPERTIES = {
+  complete: {
+    type: "boolean",
+    description:
+      "True when items is the whole result. Always true when every page was read; for one page asked for with page_offset or per_page, true only when that page is the whole result.",
+  },
+  total_items: {
+    type: "integer",
+    description:
+      "How many orders match in total (0 or more), as the API counts them. When every page was read, the number of items.",
+  },
+  page_offset: {
+    type: "integer",
+    description: "The page returned, 0-indexed. Only on a one-page read.",
+  },
+  per_page: {
+    type: "integer",
+    description:
+      "The page size the page was read at, when known. Only on a one-page read.",
+  },
+  total_pages: {
+    type: "integer",
+    description:
+      "How many pages the API says the result has. Only on a one-page read.",
+  },
+  next_page_offset: {
+    type: ["integer", "null"],
+    description:
+      "The page_offset to ask for next, or null on the last page. Only on a one-page read.",
+  },
+};
+
+/** The root `required` of every outputSchema that spreads the fields above. */
+const ORDER_LIST_REQUIRED = ["items", "complete", "total_items"];
+
 export const TOOL_METADATA: Record<string, ToolMeta> = {
   tastytrade_get_accounts: {
     title: "List Accounts",
@@ -2389,7 +2428,7 @@ export const TOOL_METADATA: Record<string, ToolMeta> = {
   tastytrade_search_orders: {
     title: "Search Orders (Account, Paginated)",
     description:
-      "Read-only. Returns a paginated, newest-first list of orders for one account from GET /accounts/{account_number}/orders. Use to find historical or current orders by date range (start_date/end_date, or higher-precision start_at/end_at), one or more order statuses, underlying_symbol, or futures_symbol (e.g. 'show my filled AAPL orders from last week'). Does NOT place, modify, or cancel anything. Returns the unwrapped data.items array of Order objects (id, status, order-type, time-in-force, price/price-effect as string-decimals, legs with per-leg fills, lifecycle timestamps, cancellable/editable flags). Pagination is offset-based via page_offset/per_page: the unwrapped result is only the array (no cursor or total is echoed back), so request the next page by incrementing page_offset until you receive fewer than per_page rows. On failure the tool returns an isError envelope carrying a structured ToolError { code, message, retryable }: an invalid status value or malformed date yields code 'validation' (HTTP 422), an account this credential does not hold yields code 'auth_failed', and exceeding the 50/sec global rate limit yields 'rate_limit_exceeded'. PROVENANCE: every Order carries `source`, the identifier the originating application sent with the submit. Orders placed through this server carry `tastytrade-mcp/<version>`, so an order an agent placed is distinguishable from one entered by hand or by another integration. The API exposes no `source` query filter, so filter on it client-side after reading. `source` and `external-identifier` are the only provenance the read side carries: `external-identifier` is echoed when the order was placed with one, and absent otherwise.",
+      "Read-only. Returns a newest-first list of orders for one account from GET /accounts/{account_number}/orders. Use to find historical or current orders by date range (start_date/end_date, or higher-precision start_at/end_at), one or more order statuses, underlying_symbol, or futures_symbol (e.g. 'show my filled AAPL orders from last week'). Does NOT place, modify, or cancel anything. The Order objects come back under items (id, status, order-type, time-in-force, price/price-effect as string-decimals, legs with per-leg fills, lifecycle timestamps, cancellable/editable flags). With no page_offset and no per_page it reads every page and returns {items, complete: true, total_items}: every matching order, or an error, never part of the list; more than 10,000 matching orders is refused, so narrow the search. With page_offset or per_page it returns that one page with complete, total_items, total_pages, page_offset, per_page and next_page_offset (null on the last page); complete is true only when that page is the whole result. per_page is 1-200. On failure the tool returns an isError envelope carrying a structured ToolError { code, message, retryable }: an invalid status value or malformed date yields code 'validation' (HTTP 422), an account this credential does not hold yields code 'auth_failed', and exceeding the 50/sec global rate limit yields 'rate_limit_exceeded'. PROVENANCE: every Order carries `source`, the identifier the originating application sent with the submit. Orders placed through this server carry `tastytrade-mcp/<version>`, so an order an agent placed is distinguishable from one entered by hand or by another integration. The API exposes no `source` query filter, so filter on it client-side after reading. `source` and `external-identifier` are the only provenance the read side carries: `external-identifier` is echoed when the order was placed with one, and absent otherwise.",
     paramDescriptions: {
       account_number:
         "The tastytrade account number to search orders for (e.g. '5WX34382'). Required.",
@@ -2411,9 +2450,9 @@ export const TOOL_METADATA: Record<string, ToolMeta> = {
         "Filter by futures symbol (e.g. '/ESM6'); matches both futures and futures-option orders on that product.",
       sort: "Sort direction by received time. 'Desc' = newest first (default), 'Asc' = oldest first.",
       page_offset:
-        "Zero-indexed page offset for pagination. Increment to page forward; the page cursor is not echoed in the unwrapped result.",
+        "Zero-indexed page to return. With page_offset or per_page the search returns that one page with complete, total_items, total_pages, page_offset, per_page and next_page_offset (null on the last page); complete is true only when that page is the whole result. Omit both to read every page.",
       per_page:
-        "Number of orders per page (1-2000). Defaults to the API default when omitted.",
+        "Orders on the one page returned, 1-200; with only page_offset given the API's default page size applies. Omit both per_page and page_offset to read every page.",
     },
     outputSchema: {
       type: "object",
@@ -2423,7 +2462,7 @@ export const TOOL_METADATA: Record<string, ToolMeta> = {
           $schema: "https://json-schema.org/draft/2020-12/schema",
           type: "array",
           description:
-            "Unwrapped data.items: an array of Order objects, newest-first by default. The underlying endpoint wraps this as {data:{items:[...]}}; the MCP tool returns only the array (no pagination cursor). Empty array if no orders match.",
+            "Unwrapped data.items: an array of Order objects, newest-first by default. The underlying endpoint wraps this as {data:{items:[...]}}. Empty array if no orders match.",
           items: {
             type: "object",
             description:
@@ -2633,14 +2672,15 @@ export const TOOL_METADATA: Record<string, ToolMeta> = {
             required: ["id", "status"],
           },
         },
+        ...ORDER_LIST_PAGING_PROPERTIES,
       },
-      required: ["items"],
+      required: ORDER_LIST_REQUIRED,
     },
   },
   tastytrade_get_orders: {
     title: "Search Orders (Deprecated Alias)",
     description:
-      "DEPRECATED read-only alias of tastytrade_search_orders with identical inputs, behavior, and output; retained only for backward compatibility and scheduled for removal. Do NOT select this tool for new calls; prefer tastytrade_search_orders. Both dispatch to the same handler and call GET /accounts/{account_number}/orders, returning the same unwrapped data.items array of Order objects with the same offset-based page_offset/per_page pagination (no cursor echoed back) and the same isError envelope on failure (code 'validation' on a bad status/date, 'auth_failed' on an account this credential does not hold, 'rate_limit_exceeded' once the 50/sec global rate limit is exceeded). PROVENANCE: every Order carries `source`, the identifier the originating application sent with the submit. Orders placed through this server carry `tastytrade-mcp/<version>`, so an order an agent placed is distinguishable from one entered by hand or by another integration. The API exposes no `source` query filter, so filter on it client-side after reading. `source` and `external-identifier` are the only provenance the read side carries: `external-identifier` is echoed when the order was placed with one, and absent otherwise.",
+      "DEPRECATED read-only alias of tastytrade_search_orders with identical inputs, behavior, and output; retained only for backward compatibility and scheduled for removal. Do NOT select this tool for new calls; prefer tastytrade_search_orders. Both dispatch to the same handler and call GET /accounts/{account_number}/orders, returning the same Order objects under items. With no page_offset and no per_page it reads every page and returns {items, complete: true, total_items}: every matching order, or an error, never part of the list; more than 10,000 matching orders is refused, so narrow the search. With page_offset or per_page it returns that one page with complete, total_items, total_pages, page_offset, per_page and next_page_offset (null on the last page); complete is true only when that page is the whole result. per_page is 1-200. It returns the same isError envelope on failure (code 'validation' on a bad status/date, 'auth_failed' on an account this credential does not hold, 'rate_limit_exceeded' once the 50/sec global rate limit is exceeded). PROVENANCE: every Order carries `source`, the identifier the originating application sent with the submit. Orders placed through this server carry `tastytrade-mcp/<version>`, so an order an agent placed is distinguishable from one entered by hand or by another integration. The API exposes no `source` query filter, so filter on it client-side after reading. `source` and `external-identifier` are the only provenance the read side carries: `external-identifier` is echoed when the order was placed with one, and absent otherwise.",
     paramDescriptions: {
       account_number:
         "The tastytrade account number to search orders for. Required.",
@@ -2658,8 +2698,10 @@ export const TOOL_METADATA: Record<string, ToolMeta> = {
       futures_symbol:
         "Filter by futures symbol; matches futures and futures-option orders.",
       sort: "Sort direction. 'Desc' = newest first (default), 'Asc' = oldest first.",
-      page_offset: "Zero-indexed pagination offset.",
-      per_page: "Results per page (1-2000).",
+      page_offset:
+        "Zero-indexed page to return. With page_offset or per_page the search returns that one page with complete, total_items, total_pages, page_offset, per_page and next_page_offset (null on the last page); complete is true only when that page is the whole result. Omit both to read every page.",
+      per_page:
+        "Orders on the one page returned, 1-200; with only page_offset given the API's default page size applies. Omit both per_page and page_offset to read every page.",
     },
     outputSchema: {
       type: "object",
@@ -2695,8 +2737,9 @@ export const TOOL_METADATA: Record<string, ToolMeta> = {
             required: ["id", "status"],
           },
         },
+        ...ORDER_LIST_PAGING_PROPERTIES,
       },
-      required: ["items"],
+      required: ORDER_LIST_REQUIRED,
     },
   },
   tastytrade_get_live_orders: {
@@ -3932,7 +3975,7 @@ export const TOOL_METADATA: Record<string, ToolMeta> = {
   tastytrade_search_customer_orders: {
     title: "Search Customer Orders (All Accounts)",
     description:
-      "Read-only: searches historical and current orders across the accounts you name, via GET /customers/me/orders. account_numbers is REQUIRED: the endpoint returns 400 (validation_error, domain account-numbers) without it, so there is no search-every-account form — read the list from tastytrade_get_accounts first. The customer is always the one the configured credential belongs to; there is no customer_id argument. Use this when the user wants order history or status that may span multiple accounts; prefer tastytrade_search_orders when the search is scoped to a single known account_number. Filter by date range (start_date/end_date as calendar days, or higher-precision start_at/end_at instants), one or more order statuses, underlying_symbol, underlying_instrument_type, futures_symbol, and account_numbers, which is required rather than optional; sort defaults to Desc (newest first). Does NOT place, modify, or cancel any order and moves no money. Returns a JSON array of Order objects (each with id, account-number, status, order-type, time-in-force, price/price-effect as string-decimals, underlying-symbol, lifecycle timestamps received-at/live-at/terminal-at, cancellable/editable flags, and legs[] carrying remaining-quantity and fills). Pagination: page_offset/per_page page the underlying request, but the result is the bare order array with no pagination cursor, total, or context echoed back, so a result set larger than per_page is silently truncated and the caller cannot detect the truncation. Errors are returned as an isError:true ToolError with a stable `code` (e.g. validation for malformed dates, auth_failed for inaccessible accounts or an invalid session, rate_limit_exceeded); branch on code, never on message text. PROVENANCE: every Order carries `source`, the identifier the originating application sent with the submit. Orders placed through this server carry `tastytrade-mcp/<version>`, so an order an agent placed is distinguishable from one entered by hand or by another integration. The API exposes no `source` query filter, so filter on it client-side after reading. `source` and `external-identifier` are the only provenance the read side carries: `external-identifier` is echoed when the order was placed with one, and absent otherwise.",
+      "Read-only: searches historical and current orders across the accounts you name, via GET /customers/me/orders. account_numbers is REQUIRED: the endpoint returns 400 (validation_error, domain account-numbers) without it, so there is no search-every-account form — read the list from tastytrade_get_accounts first. The customer is always the one the configured credential belongs to; there is no customer_id argument. Use this when the user wants order history or status that may span multiple accounts; prefer tastytrade_search_orders when the search is scoped to a single known account_number. Filter by date range (start_date/end_date as calendar days, or higher-precision start_at/end_at instants), one or more order statuses, underlying_symbol, underlying_instrument_type, futures_symbol, and account_numbers, which is required rather than optional; sort defaults to Desc (newest first). Does NOT place, modify, or cancel any order and moves no money. The Order objects come back under items (each with id, account-number, status, order-type, time-in-force, price/price-effect as string-decimals, underlying-symbol, lifecycle timestamps received-at/live-at/terminal-at, cancellable/editable flags, and legs[] carrying remaining-quantity and fills). With no page_offset and no per_page it reads every page and returns {items, complete: true, total_items}: every matching order, or an error, never part of the list; more than 10,000 matching orders is refused, so narrow the search. With page_offset or per_page it returns that one page with complete, total_items, total_pages, page_offset, per_page and next_page_offset (null on the last page); complete is true only when that page is the whole result. per_page is 1-200. Errors are returned as an isError:true ToolError with a stable `code` (e.g. validation for malformed dates, auth_failed for inaccessible accounts or an invalid session, rate_limit_exceeded); branch on code, never on message text. PROVENANCE: every Order carries `source`, the identifier the originating application sent with the submit. Orders placed through this server carry `tastytrade-mcp/<version>`, so an order an agent placed is distinguishable from one entered by hand or by another integration. The API exposes no `source` query filter, so filter on it client-side after reading. `source` and `external-identifier` are the only provenance the read side carries: `external-identifier` is echoed when the order was placed with one, and absent otherwise.",
     paramDescriptions: {
       account_numbers:
         "Optional array of tastytrade account numbers (e.g. ['5WX34382']) to restrict the search to specific accounts owned by the customer. Sent as repeated account-numbers[]= query params. Omit to search all of the customer's accounts.",
@@ -3954,9 +3997,9 @@ export const TOOL_METADATA: Record<string, ToolMeta> = {
         "Filter by futures symbol (e.g. '/ESM6'); matches both futures and futures-option orders on that product.",
       sort: "Sort direction by order time. 'Desc' (default) returns newest first; 'Asc' returns oldest first.",
       page_offset:
-        "Zero-indexed page number for the underlying request. The pagination cursor is not echoed in the unwrapped array result.",
+        "Zero-indexed page to return. With page_offset or per_page the search returns that one page with complete, total_items, total_pages, page_offset, per_page and next_page_offset (null on the last page); complete is true only when that page is the whole result. Omit both to read every page.",
       per_page:
-        "Maximum number of orders per page on the underlying request (1-2000). Because no total is returned, a full result set exceeding this value is truncated to per_page with no indicator.",
+        "Orders on the one page returned, 1-200; with only page_offset given the API's default page size applies. Omit both per_page and page_offset to read every page.",
     },
     outputSchema: {
       type: "object",
@@ -3966,7 +4009,7 @@ export const TOOL_METADATA: Record<string, ToolMeta> = {
           $schema: "https://json-schema.org/draft/2020-12/schema",
           type: "array",
           description:
-            "Array of Order objects matching the filters, across the customer's accounts. The underlying tastytrade endpoint returns {data:{items:[...]},context,pagination}; the MCP client unwraps to .data.data.items and returns just this array (pagination/context are dropped).",
+            "Array of Order objects matching the filters, across the customer's accounts. The underlying tastytrade endpoint returns {data:{items:[...]},context,pagination}; the MCP client unwraps .data.data.items to this array and reports the pagination block's totals beside it.",
           items: {
             type: "object",
             description:
@@ -4230,8 +4273,9 @@ export const TOOL_METADATA: Record<string, ToolMeta> = {
             ],
           },
         },
+        ...ORDER_LIST_PAGING_PROPERTIES,
       },
-      required: ["items"],
+      required: ORDER_LIST_REQUIRED,
     },
   },
   tastytrade_get_customer_live_orders: {
@@ -4493,14 +4537,14 @@ export const TOOL_METADATA: Record<string, ToolMeta> = {
   tastytrade_get_complex_orders: {
     title: "List Complex Orders (Paginated)",
     description:
-      "Read-only. Returns a paginated list of every complex multi-leg order strategy (OTO, OCO, OTOCO, PAIRS) for one account via GET /accounts/{account_number}/complex-orders. Use this for the full/historical set; use tastytrade_get_live_complex_orders instead when you only want strategies that had a component placed today. Each item is a ComplexOrder: id, account-number, type, trigger-order (an Order, null for OCO/PAIRS), orders[] (child Orders carrying status/legs/fills/contingent-status/complex-order-tag), related-orders[], terminal-at, and for PAIRS the ratio-price-comparator/ratio-price-threshold/ratio-price-is-threshold-based-on-notional fields. The underlying API wraps the payload as {data:{items:[...]}}; this tool returns just the bare items array (no pagination cursor or total is surfaced). Page through with page_offset (0-indexed) and per_page. No side effects. Failures come back as isError:true with a structured ToolError code: auth_failed (401/403, or an account_number this credential does not hold), validation (422), or rate_limit_exceeded (429). PROVENANCE: every Order carries `source`, the identifier the originating application sent with the submit. Orders placed through this server carry `tastytrade-mcp/<version>`, so an order an agent placed is distinguishable from one entered by hand or by another integration. The API exposes no `source` query filter, so filter on it client-side after reading. `source` and `external-identifier` are the only provenance the read side carries: `external-identifier` is echoed when the order was placed with one, and absent otherwise.",
+      "Read-only. Returns a list of every complex multi-leg order strategy (OTO, OCO, OTOCO, PAIRS) for one account via GET /accounts/{account_number}/complex-orders. Use this for the full/historical set; use tastytrade_get_live_complex_orders instead when you only want strategies that had a component placed today. Each item is a ComplexOrder: id, account-number, type, trigger-order (an Order, null for OCO/PAIRS), orders[] (child Orders carrying status/legs/fills/contingent-status/complex-order-tag), related-orders[], terminal-at, and for PAIRS the ratio-price-comparator/ratio-price-threshold/ratio-price-is-threshold-based-on-notional fields. The underlying API wraps the payload as {data:{items:[...]}}; the ComplexOrder objects come back under items. With no page_offset and no per_page it reads every page and returns {items, complete: true, total_items}: every complex order, or an error, never part of the list; more than 10,000 complex orders is refused. With page_offset or per_page it returns that one page with complete, total_items, total_pages, page_offset, per_page and next_page_offset (null on the last page); complete is true only when that page is the whole result. per_page is 1-200. No side effects. Failures come back as isError:true with a structured ToolError code: auth_failed (401/403, or an account_number this credential does not hold), validation (422), or rate_limit_exceeded (429). PROVENANCE: every Order carries `source`, the identifier the originating application sent with the submit. Orders placed through this server carry `tastytrade-mcp/<version>`, so an order an agent placed is distinguishable from one entered by hand or by another integration. The API exposes no `source` query filter, so filter on it client-side after reading. `source` and `external-identifier` are the only provenance the read side carries: `external-identifier` is echoed when the order was placed with one, and absent otherwise.",
     paramDescriptions: {
       account_number:
         "The tastytrade account number (e.g. '5WX34382') whose complex orders to list. Scopes the query to this account.",
       page_offset:
-        "Pagination offset, 0-indexed (page 0 is the first page). Optional; the API defaults to the first page when omitted. Pages the underlying request only - the resulting cursor is not echoed back in the unwrapped array.",
+        "Zero-indexed page to return. With page_offset or per_page the tool returns that one page with complete, total_items, total_pages, page_offset, per_page and next_page_offset (null on the last page); complete is true only when that page is the whole result. Omit both to read every page.",
       per_page:
-        "Number of results per page (must be >= 1). Optional; the API applies its own default page size when omitted.",
+        "Complex orders on the one page returned, 1-200; with only page_offset given the API's default page size applies. Omit both per_page and page_offset to read every page.",
     },
     outputSchema: {
       type: "object",
@@ -4510,7 +4554,7 @@ export const TOOL_METADATA: Record<string, ToolMeta> = {
           $schema: "https://json-schema.org/draft/2020-12/schema",
           type: "array",
           description:
-            "Array of ComplexOrder objects for the account. The underlying endpoint returns {data:{items:[...]}}; the tool unwraps and returns only this array. Pagination is controlled by the page_offset/per_page inputs; no cursor/total is included in the output.",
+            "Array of ComplexOrder objects for the account. The underlying endpoint returns {data:{items:[...]}}; the tool unwraps it to this array.",
           items: {
             type: "object",
             description: "A single complex multi-leg order strategy.",
@@ -4766,14 +4810,15 @@ export const TOOL_METADATA: Record<string, ToolMeta> = {
             required: ["id", "account-number", "type", "orders"],
           },
         },
+        ...ORDER_LIST_PAGING_PROPERTIES,
       },
-      required: ["items"],
+      required: ORDER_LIST_REQUIRED,
     },
   },
   tastytrade_get_live_complex_orders: {
     title: "List Today's Complex Orders",
     description:
-      "Read-only. Returns every complex order for an account that had at least one component order placed today, in any status, via GET /accounts/{account_number}/complex-orders/live. 'Live' here means submitted-today, NOT 'currently working' - a Filled, Cancelled, or Expired strategy from today still appears. Use for an intraday snapshot of today's complex-order activity; use tastytrade_get_complex_orders for the full/historical paginated set. Returns an un-paginated array of ComplexOrder objects (the API's {data:{items:[...]}} unwrapped to the bare items array), each with id, type, trigger-order, child orders[] (status/legs/fills/contingent-status), related-orders[], terminal-at, and PAIRS ratio fields. No side effects. Failures return isError:true with a ToolError code: auth_failed (401/403, or an account_number this credential does not hold) or rate_limit_exceeded (429). PROVENANCE: every Order carries `source`, the identifier the originating application sent with the submit. Orders placed through this server carry `tastytrade-mcp/<version>`, so an order an agent placed is distinguishable from one entered by hand or by another integration. The API exposes no `source` query filter, so filter on it client-side after reading. `source` and `external-identifier` are the only provenance the read side carries: `external-identifier` is echoed when the order was placed with one, and absent otherwise.",
+      "Read-only. Returns every complex order for an account that had at least one component order placed today, in any status, via GET /accounts/{account_number}/complex-orders/live. 'Live' here means submitted-today, NOT 'currently working' - a Filled, Cancelled, or Expired strategy from today still appears. Use for an intraday snapshot of today's complex-order activity; use tastytrade_get_complex_orders for the full/historical paginated set. Returns the whole list in one response, as the API sends it; an answer with no items array, an order without an id, a pagination block naming more than one page, or more than 10,000 complex orders is refused, and no partial list is returned. The items are ComplexOrder objects (the API's {data:{items:[...]}} unwrapped to the bare items array), each with id, type, trigger-order, child orders[] (status/legs/fills/contingent-status), related-orders[], terminal-at, and PAIRS ratio fields. No side effects. Failures return isError:true with a ToolError code: auth_failed (401/403, or an account_number this credential does not hold) or rate_limit_exceeded (429). PROVENANCE: every Order carries `source`, the identifier the originating application sent with the submit. Orders placed through this server carry `tastytrade-mcp/<version>`, so an order an agent placed is distinguishable from one entered by hand or by another integration. The API exposes no `source` query filter, so filter on it client-side after reading. `source` and `external-identifier` are the only provenance the read side carries: `external-identifier` is echoed when the order was placed with one, and absent otherwise.",
     paramDescriptions: {
       account_number:
         "The tastytrade account number (e.g. '5WX34382') whose today's complex orders to list. Scopes the query to this account.",

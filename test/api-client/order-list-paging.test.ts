@@ -1,0 +1,496 @@
+/**
+ * The order searches and the complex-order list read every page unless the
+ * caller asks for one, through the same pager as the live-order reads: every
+ * page must carry `total-items` and `total-pages`, the orders returned must
+ * number `total-items`, and anything else is an upstream_error, never a
+ * partial list. Asked for one page (page_offset or per_page), they return that
+ * page with the API's totals and say whether it is the whole result.
+ *
+ * Today's complex orders come back in one response with no pagination block,
+ * and are read once, strictly, as the unpaged live-orders read is.
+ */
+
+import { describe, it, expect, jest, afterEach } from "@jest/globals";
+import type { InternalAxiosRequestConfig } from "axios";
+import { TastytradeClient } from "../../src/api-client.js";
+import type { HttpAdapter } from "../../src/api-client.js";
+import { adaptError } from "../../src/safety/errors.js";
+import type { ToolError } from "../../src/safety/errors.js";
+
+const ACCOUNT = "5WX00001";
+const SEARCH_PATH = `/accounts/${ACCOUNT}/orders`;
+const COMPLEX_PATH = `/accounts/${ACCOUNT}/complex-orders`;
+const LIVE_COMPLEX_PATH = `/accounts/${ACCOUNT}/complex-orders/live`;
+
+const SEARCH_HINT =
+  "Repeating this read will not help. Narrow the search so fewer orders match (a later start_date, an earlier end_date, a status or an underlying_symbol), or read it one page at a time with page_offset and per_page; each page says how many orders match in total and whether it is the whole result.";
+const COMPLEX_HINT =
+  "Repeating this read will not help. Read tastytrade_get_complex_orders one page at a time with page_offset and per_page, or read a strategy you can name with tastytrade_get_complex_order.";
+
+/** A client whose adapter answers each request from `reply` and records it. */
+function recordingClient(
+  reply: (config: InternalAxiosRequestConfig) => unknown,
+): { client: TastytradeClient; seen: InternalAxiosRequestConfig[] } {
+  const seen: InternalAxiosRequestConfig[] = [];
+  const adapter: HttpAdapter = (config) => {
+    seen.push(config);
+    return Promise.resolve({
+      data: reply(config),
+      status: 200,
+      statusText: "200",
+      headers: {},
+      config,
+    } as never);
+  };
+  const client = new TastytradeClient(
+    { apiUrl: "https://api.cert.tastyworks.com" },
+    { adapter, tokenProvider: () => "t" },
+  );
+  return { client, seen };
+}
+
+function params(config: InternalAxiosRequestConfig): Record<string, unknown> {
+  return (config.params ?? {}) as Record<string, unknown>;
+}
+
+async function errorOf(call: Promise<unknown>): Promise<ToolError> {
+  try {
+    await call;
+  } catch (error) {
+    return adaptError(error);
+  }
+  throw new Error("expected the call to reject");
+}
+
+/** `n` order rows with ids `from`, `from + 1`, and so on. */
+const orderRows = (n: number, from = 0) =>
+  Array.from({ length: n }, (_, i) => ({ id: from + i }));
+
+/** A response holding `rows`, with a pagination block. */
+const pageOf = (
+  rows: unknown[],
+  totalItems: number,
+  totalPages: number,
+  extra: Record<string, unknown> = {},
+) => ({
+  data: { items: rows },
+  pagination: {
+    "total-items": totalItems,
+    "total-pages": totalPages,
+    ...extra,
+  },
+});
+
+/** A server holding `list`, paged 200 at a time whatever is asked for. */
+function listServer(list: unknown[], totalItems = list.length) {
+  return recordingClient((config) => {
+    const offset = Number(params(config)["page-offset"] ?? 0);
+    return pageOf(
+      list.slice(offset * 200, offset * 200 + 200),
+      totalItems,
+      Math.ceil(totalItems / 200),
+      { "per-page": 200, "page-offset": offset },
+    );
+  });
+}
+
+const offsets = (seen: InternalAxiosRequestConfig[]) =>
+  seen.map((c) => params(c)["page-offset"]);
+
+const NOW = Date.parse("2026-03-15T12:00:00.000Z");
+const DAY = 24 * 60 * 60 * 1000;
+
+afterEach(() => {
+  jest.restoreAllMocks();
+});
+
+describe("order search, every page", () => {
+  it("reads every page at per-page=200, with one start-date for all of them", async () => {
+    // The clock moves two days between page reads: a start worked out per page
+    // would differ between them.
+    let now = NOW;
+    jest.spyOn(Date, "now").mockImplementation(() => now);
+    const all = orderRows(535);
+    const { client, seen } = recordingClient((config) => {
+      const offset = params(config)["page-offset"] as number;
+      now += 2 * DAY;
+      return pageOf(all.slice(offset * 200, offset * 200 + 200), 535, 3);
+    });
+
+    const result = await client.searchOrders(ACCOUNT);
+
+    expect(result).toEqual({ items: all, complete: true, total_items: 535 });
+    expect(seen.map((c) => c.url)).toEqual([
+      SEARCH_PATH,
+      SEARCH_PATH,
+      SEARCH_PATH,
+    ]);
+    expect(seen.map(params)).toEqual(
+      [0, 1, 2].map((offset) => ({
+        "start-date": "2026-02-13",
+        "per-page": 200,
+        "page-offset": offset,
+      })),
+    );
+  });
+
+  it("treats a null page_offset and an undefined per_page as absent", async () => {
+    const { client, seen } = listServer(orderRows(3));
+    const result = await client.searchOrders(ACCOUNT, {
+      "start-date": "2026-01-01",
+      "page-offset": null,
+      "per-page": undefined,
+    });
+    expect(result).toEqual({
+      items: orderRows(3),
+      complete: true,
+      total_items: 3,
+    });
+    expect(params(seen[0])).toEqual({
+      "start-date": "2026-01-01",
+      "per-page": 200,
+      "page-offset": 0,
+    });
+  });
+
+  it("returns an empty search as complete, after one request", async () => {
+    const { client, seen } = recordingClient(() => pageOf([], 0, 0));
+    expect(
+      await client.searchOrders(ACCOUNT, { "start-date": "2026-01-01" }),
+    ).toEqual({ items: [], complete: true, total_items: 0 });
+    expect(seen).toHaveLength(1);
+  });
+
+  it("refuses a page 0 with no pagination block, without a second request", async () => {
+    const { client, seen } = recordingClient(() => ({
+      data: { items: orderRows(3) },
+    }));
+    const err = await errorOf(
+      client.searchOrders(ACCOUNT, { "start-date": "2026-01-01" }),
+    );
+    expect(err).toMatchObject({
+      code: "upstream_error",
+      retryable: false,
+      hint: SEARCH_HINT,
+    });
+    expect(err.message).toBe(
+      `The tastytrade API answered page 0 of ${SEARCH_PATH} without a pagination block, so it cannot be told whether more pages follow. No partial list is returned and no state was changed.`,
+    );
+    expect(seen).toHaveLength(1);
+  });
+
+  it("refuses a search of more than 10,000 orders after reading page 0", async () => {
+    const { client, seen } = recordingClient(() =>
+      pageOf(orderRows(200), 10_001, 50),
+    );
+    const err = await errorOf(
+      client.searchOrders(ACCOUNT, { "start-date": "2026-01-01" }),
+    );
+    expect(err.code).toBe("upstream_error");
+    expect(err.retryable).toBe(false);
+    expect(err.hint).toBe(SEARCH_HINT);
+    expect(err.message).toBe(
+      `${SEARCH_PATH} has 10001 orders, more than the 10000 this server reads; refusing to return a partial list. No state was changed.`,
+    );
+    expect(seen).toHaveLength(1);
+  });
+
+  it("refuses a page holding more than 200 orders before asking for the next", async () => {
+    const pages = [orderRows(200), orderRows(201, 200), orderRows(134, 401)];
+    const { client, seen } = recordingClient((config) =>
+      pageOf(pages[params(config)["page-offset"] as number], 535, 3),
+    );
+    const err = await errorOf(
+      client.searchOrders(ACCOUNT, { "start-date": "2026-01-01" }),
+    );
+    expect(err.code).toBe("upstream_error");
+    expect(err.retryable).toBe(false);
+    expect(err.message).toBe(
+      `The tastytrade API answered page 1 of ${SEARCH_PATH} with 201 orders, more than the 200 per page this server asked for. No partial list is returned and no state was changed.`,
+    );
+    expect(offsets(seen)).toEqual([0, 1]);
+  });
+
+  it("refuses orders that fall short of total-items the same way on every pass", async () => {
+    const all = orderRows(534);
+    const { client, seen } = listServer(all, 535);
+    const err = await errorOf(
+      client.searchOrders(ACCOUNT, { "start-date": "2026-01-01" }),
+    );
+    expect(err.code).toBe("upstream_error");
+    expect(err.retryable).toBe(false);
+    expect(err.hint).toBe(SEARCH_HINT);
+    expect(err.message).toBe(
+      `The tastytrade API's totals for ${SEARCH_PATH} did not match the orders it returned: 534 orders came back on 3 pages, although total-items is 535, the same on each of 3 reads. No partial list is returned and no state was changed.`,
+    );
+    expect(offsets(seen)).toEqual([0, 1, 2, 0, 1, 2, 0, 1, 2]);
+  });
+
+  it("names the order list, not the live one, when it keeps changing", async () => {
+    let request = 0;
+    const { client } = recordingClient((config) => {
+      const offset = params(config)["page-offset"] as number;
+      // A different list on each pass, each moving between its two pages.
+      const pass = Math.floor(request++ / 2);
+      return pageOf(orderRows(offset === 0 ? 200 : 1, pass), 201, 2);
+    });
+    const err = await errorOf(
+      client.searchOrders(ACCOUNT, { "start-date": "2026-01-01" }),
+    );
+    expect(err.retryable).toBe(true);
+    expect(err.message).toMatch(
+      new RegExp(`^The order list at ${SEARCH_PATH} was changing too fast`),
+    );
+  });
+
+  it("sends account-numbers[] on every page of a customer search", async () => {
+    const { client, seen } = listServer(orderRows(250));
+    const result = await client.searchCustomerOrders("me", {
+      "account-numbers[]": [ACCOUNT, "5WX00002"],
+      "start-date": "2026-01-01",
+    });
+    expect(result).toEqual({
+      items: orderRows(250),
+      complete: true,
+      total_items: 250,
+    });
+    expect(seen.map((c) => c.url)).toEqual([
+      "/customers/me/orders",
+      "/customers/me/orders",
+    ]);
+    for (const config of seen) {
+      expect(params(config)["account-numbers[]"]).toEqual([
+        ACCOUNT,
+        "5WX00002",
+      ]);
+    }
+    expect(offsets(seen)).toEqual([0, 1]);
+  });
+});
+
+describe("order search, one page", () => {
+  const params535 = { "start-date": "2026-01-01" };
+
+  it("returns the page asked for with its totals, and says it is not the whole result", async () => {
+    const { client, seen } = listServer(orderRows(535));
+    const result = await client.searchOrders(ACCOUNT, {
+      ...params535,
+      "page-offset": 1,
+    });
+    expect(result).toEqual({
+      items: orderRows(200, 200),
+      complete: false,
+      total_items: 535,
+      total_pages: 3,
+      page_offset: 1,
+      per_page: 200,
+      next_page_offset: 2,
+    });
+    // One request, with the params as given: no per-page added.
+    expect(seen).toHaveLength(1);
+    expect(params(seen[0])).toEqual({ ...params535, "page-offset": 1 });
+  });
+
+  it("says a single page holding every order is the whole result", async () => {
+    const { client, seen } = recordingClient(() => pageOf(orderRows(3), 3, 1));
+    const result = await client.searchOrders(ACCOUNT, {
+      ...params535,
+      "page-offset": 0,
+      "per-page": 200,
+    });
+    expect(result).toEqual({
+      items: orderRows(3),
+      complete: true,
+      total_items: 3,
+      total_pages: 1,
+      page_offset: 0,
+      per_page: 200,
+      next_page_offset: null,
+    });
+    expect(seen).toHaveLength(1);
+  });
+
+  it("does not call a page complete when its rows and totals disagree", async () => {
+    const page = (rows: unknown[], items: number, pages: number) =>
+      recordingClient(() => pageOf(rows, items, pages)).client.searchOrders(
+        ACCOUNT,
+        { ...params535, "per-page": 5 },
+      );
+    // Fewer rows than total-items, an id twice, and orders on a list the
+    // block says has no pages.
+    expect((await page(orderRows(2), 3, 1)).complete).toBe(false);
+    expect((await page([{ id: 1 }, { id: 1 }], 2, 1)).complete).toBe(false);
+    expect((await page(orderRows(2), 2, 0)).complete).toBe(false);
+    // Rows and totals that agree, for contrast.
+    expect((await page(orderRows(2), 2, 1)).complete).toBe(true);
+  });
+
+  it("refuses one page with no pagination block", async () => {
+    const { client, seen } = recordingClient(() => ({
+      data: { items: orderRows(3) },
+    }));
+    const err = await errorOf(
+      client.searchOrders(ACCOUNT, { ...params535, "page-offset": 2 }),
+    );
+    expect(err).toMatchObject({
+      code: "upstream_error",
+      retryable: false,
+      hint: SEARCH_HINT,
+    });
+    expect(err.message).toBe(
+      `The tastytrade API answered page 2 of ${SEARCH_PATH} without a pagination block, so it cannot be told whether more pages follow. No partial list is returned and no state was changed.`,
+    );
+    expect(seen).toHaveLength(1);
+  });
+
+  it("refuses one page holding more than 200 orders", async () => {
+    const { client } = recordingClient(() => pageOf(orderRows(201), 201, 1));
+    const err = await errorOf(
+      client.searchOrders(ACCOUNT, { ...params535, "per-page": 200 }),
+    );
+    expect(err.code).toBe("upstream_error");
+    expect(err.message).toMatch(/with 201 orders, more than the 200 per page/);
+  });
+
+  it("returns a page past the end as empty and incomplete, with no next page", async () => {
+    const { client } = listServer(orderRows(535));
+    const result = await client.searchOrders(ACCOUNT, {
+      ...params535,
+      "page-offset": 5,
+    });
+    expect(result).toEqual({
+      items: [],
+      complete: false,
+      total_items: 535,
+      total_pages: 3,
+      page_offset: 5,
+      per_page: 200,
+      next_page_offset: null,
+    });
+  });
+
+  it("reports an offset sent as text as the page the API says it answered", async () => {
+    const { client } = listServer(orderRows(535));
+    const result = await client.searchOrders(ACCOUNT, {
+      ...params535,
+      "page-offset": "1",
+    });
+    expect(result).toMatchObject({ page_offset: 1, next_page_offset: 2 });
+
+    // And refuses the page when the API does not say which page it is.
+    const bare = recordingClient(() => pageOf(orderRows(3), 535, 3));
+    const err = await errorOf(
+      bare.client.searchOrders(ACCOUNT, { ...params535, "page-offset": "1" }),
+    );
+    expect(err.code).toBe("upstream_error");
+    expect(err.message).toMatch(/without saying which page it is/);
+  });
+
+  it("leaves per_page out when neither the caller nor the API names one", async () => {
+    const { client } = recordingClient(() => pageOf(orderRows(3), 3, 1));
+    const result = await client.searchOrders(ACCOUNT, {
+      ...params535,
+      "page-offset": 0,
+    });
+    expect(result).not.toHaveProperty("per_page");
+    expect(result.complete).toBe(true);
+  });
+});
+
+describe("complex orders", () => {
+  it("reads every page of the complex-order list at per-page=200", async () => {
+    const { client, seen } = listServer(orderRows(201));
+    const result = await client.getComplexOrders(ACCOUNT);
+    expect(result).toEqual({
+      items: orderRows(201),
+      complete: true,
+      total_items: 201,
+    });
+    expect(seen.map((c) => c.url)).toEqual([COMPLEX_PATH, COMPLEX_PATH]);
+    expect(seen.map(params)).toEqual([
+      { "per-page": 200, "page-offset": 0 },
+      { "per-page": 200, "page-offset": 1 },
+    ]);
+  });
+
+  it("sends a one-page complex read with the params as given", async () => {
+    const { client, seen } = recordingClient(() =>
+      pageOf(orderRows(5), 12, 3, { "per-page": 5 }),
+    );
+    const result = await client.getComplexOrders(ACCOUNT, {
+      "page-offset": 0,
+      "per-page": 5,
+    });
+    expect(params(seen[0])).toEqual({ "page-offset": 0, "per-page": 5 });
+    expect(result).toEqual({
+      items: orderRows(5),
+      complete: false,
+      total_items: 12,
+      total_pages: 3,
+      page_offset: 0,
+      per_page: 5,
+      next_page_offset: 1,
+    });
+  });
+
+  it("gives a complex-order list error the complex-order hint", async () => {
+    const { client } = recordingClient(() => ({ data: {} }));
+    const err = await errorOf(client.getComplexOrders(ACCOUNT));
+    expect(err.hint).toBe(COMPLEX_HINT);
+    expect(err.message).toBe(
+      `The tastytrade API answered page 0 of ${COMPLEX_PATH} without an items array, so the complex orders could not be read. No state was changed.`,
+    );
+  });
+});
+
+describe("today's complex orders", () => {
+  it("returns the list from one response with no pagination block", async () => {
+    const { client, seen } = recordingClient(() => ({
+      data: { items: [{ id: "a" }, { id: "b" }] },
+    }));
+    expect(await client.getLiveComplexOrders(ACCOUNT)).toEqual([
+      { id: "a" },
+      { id: "b" },
+    ]);
+    expect(seen).toHaveLength(1);
+    expect(seen[0].url).toBe(LIVE_COMPLEX_PATH);
+    expect(params(seen[0])).toEqual({});
+  });
+
+  it("refuses an answer with no items array instead of returning it", async () => {
+    const { client, seen } = recordingClient(() => ({ data: {} }));
+    const err = await errorOf(client.getLiveComplexOrders(ACCOUNT));
+    expect(err).toMatchObject({
+      code: "upstream_error",
+      retryable: false,
+      hint: COMPLEX_HINT,
+    });
+    expect(err.message).toBe(
+      `The tastytrade API answered ${LIVE_COMPLEX_PATH} without an items array, so the complex orders could not be read. No state was changed.`,
+    );
+    expect(seen).toHaveLength(1);
+  });
+
+  it("refuses a pagination block naming more than one page", async () => {
+    const { client } = recordingClient(() => pageOf([{ id: "a" }], 2, 2));
+    const err = await errorOf(client.getLiveComplexOrders(ACCOUNT));
+    expect(err.code).toBe("upstream_error");
+    expect(err.retryable).toBe(false);
+    expect(err.message).toBe(
+      `The tastytrade API answered ${LIVE_COMPLEX_PATH} with 2 pages, although this list is read in one response. No partial list is returned and no state was changed.`,
+    );
+  });
+
+  it("refuses a list holding one complex order twice on every read", async () => {
+    const { client, seen } = recordingClient(() => ({
+      data: { items: [{ id: "a" }, { id: "a" }] },
+    }));
+    const err = await errorOf(client.getLiveComplexOrders(ACCOUNT));
+    expect(err.code).toBe("upstream_error");
+    expect(err.retryable).toBe(false);
+    expect(err.message).toBe(
+      `The tastytrade API listed order a twice in one response, the same on each of 3 reads of ${LIVE_COMPLEX_PATH}, so it cannot be told which copy is current. No partial list is returned and no state was changed.`,
+    );
+    expect(seen).toHaveLength(3);
+  });
+});

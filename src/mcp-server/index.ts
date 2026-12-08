@@ -1519,7 +1519,7 @@ export const ORDER_SEARCH_PROPERTIES = {
   per_page: {
     type: "integer",
     minimum: 1,
-    maximum: 2000,
+    maximum: 200,
     description: "Results per page.",
   },
 } as const;
@@ -1577,7 +1577,8 @@ export function customerOrderParams(args: any): Record<string, unknown> {
 
 function buildSearchOrdersToolDefs(): Tool[] {
   const sharedDescription =
-    "Paginated order search. Filter by date range (start_date/end_date or higher-precision start_at/end_at), " +
+    "Order search. Reads every page unless page_offset or per_page is given. " +
+    "Filter by date range (start_date/end_date or higher-precision start_at/end_at), " +
     "status[] (any of: " +
     ORDER_STATUSES.join(", ") +
     "), underlying_symbol, futures_symbol, etc. " +
@@ -2133,14 +2134,15 @@ function buildComplexOrderToolDefs(): Tool[] {
     {
       name: "tastytrade_get_complex_orders",
       description:
-        "Paginated list of complex orders for an account at GET /accounts/{n}/complex-orders. " +
+        "List of complex orders for an account at GET /accounts/{n}/complex-orders. " +
+        "Reads every page unless page_offset or per_page is given. " +
         "See tastytrade_get_live_complex_orders for today's submissions only.",
       inputSchema: {
         type: "object",
         properties: {
           account_number: { type: "string" },
           page_offset: { type: "integer", minimum: 0 },
-          per_page: { type: "integer", minimum: 1, maximum: 2000 },
+          per_page: { type: "integer", minimum: 1, maximum: 200 },
         },
         required: ["account_number"],
       },

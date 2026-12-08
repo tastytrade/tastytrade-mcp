@@ -166,14 +166,18 @@ export const CAP_HINT_ROWS: readonly CapHintRow[] = [
     hint: "There is no smaller futures-option chain listing, and the chain tools take no expiration or strike filter, so this product's chain cannot be listed under the current limit. Fetch contracts you can name with tastytrade_get_future_option, or have the limit raised.",
   },
   {
-    // Lists that take both a page size and a date range.
+    // The order searches, which read every page unless asked for one.
     tools: [
-      "tastytrade_get_balance_snapshots",
       "tastytrade_get_orders",
       "tastytrade_search_orders",
       "tastytrade_search_customer_orders",
-      "tastytrade_get_transactions",
     ],
+    names: [],
+    hint: "Ask for less: a narrower start_date and end_date, a status or underlying_symbol filter, or one page at a time with page_offset and per_page.",
+  },
+  {
+    // Other lists that take both a page size and a date range.
+    tools: ["tastytrade_get_balance_snapshots", "tastytrade_get_transactions"],
     names: [],
     hint: "Ask for less: a smaller per_page, or a narrower start_date and end_date.",
   },
