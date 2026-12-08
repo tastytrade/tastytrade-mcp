@@ -225,8 +225,24 @@ beforeEach(async () => {
 
   // Every unrouted request answers `{ data: { items: [] } }`, which is a shape
   // every template can read, so each read succeeds and the token count is not
-  // confused by an incidental refusal.
-  h = await createHarness({ fallback: { data: { items: [] } } });
+  // confused by an incidental refusal. The live-order read accepts a page only
+  // through its pagination block, which the API sends with an empty list too.
+  h = await createHarness({
+    fallback: { data: { items: [] } },
+    routes: [
+      {
+        matcher: `/accounts/${ACCOUNT}/orders/live`,
+        method: "GET",
+        reply: {
+          raw: true,
+          data: {
+            data: { items: [] },
+            pagination: { "total-items": 0, "total-pages": 0 },
+          },
+        },
+      },
+    ],
+  });
 
   // The reset moved BELOW createHarness. The harness now
   // resolves the credential's account set at construction (see its warm-up),

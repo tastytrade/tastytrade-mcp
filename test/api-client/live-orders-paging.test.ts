@@ -5,15 +5,16 @@
  * on 20261012.
  *
  * Both live-orders reads walk every page at per-page=200 and accept a page
- * only through its pagination block, which must carry whole `total-items`
- * and `total-pages`; the orders returned must number `total-items`. The one
- * exception is the customer endpoint under an Accept-Version before 20261012,
- * which does not page and is read in one request. They are the reconciliation
- * read after an in-doubt write, so a malformed page, a non-empty page with no
- * pagination block or no total-items, a runaway walk, a list that keeps
- * moving between pages, orders that disagree with their own totals or a
- * response that lists an order twice is an upstream_error, never a partial
- * or empty list.
+ * only through its pagination block, which must carry `total-items` and
+ * `total-pages` as whole JSON numbers; the orders returned must number
+ * `total-items`. The one exception is the customer endpoint under an
+ * Accept-Version before 20261012, which does not page and is read in one
+ * request. They are the reconciliation read after an in-doubt write, so a
+ * malformed page, a page with no pagination block (an empty page 0 included)
+ * or no total-items, more pages than the cap, a list that keeps moving
+ * between pages, pages that overlap the same way on every read, orders that
+ * disagree with their own totals or a response that lists an order twice is
+ * an upstream_error, never a partial or empty list.
  */
 
 import {
@@ -180,13 +181,34 @@ describe("live orders paging", () => {
     expect(err.retryable).toBe(false);
   });
 
-  it("refuses to return a partial list past the page cap", async () => {
-    const { client, seen } = recordingClient((config) => ({
-      data: { items: [{ id: params(config)["page-offset"] }] },
-      pagination: { "total-items": 1000, "total-pages": 1000 },
-    }));
-    const err = await errorOf(client.getLiveOrders(ACCOUNT));
-    expect(err.code).toBe("upstream_error");
+  it.each([51, 1000])(
+    "refuses a page 0 whose total-pages is %p, over the cap of 50, without reading further",
+    async (totalPages) => {
+      const { client, seen } = recordingClient((config) => ({
+        data: { items: [{ id: params(config)["page-offset"] }] },
+        pagination: { "total-items": totalPages, "total-pages": totalPages },
+      }));
+      const err = await errorOf(client.getLiveOrders(ACCOUNT));
+      expect(err.code).toBe("upstream_error");
+      expect(err.retryable).toBe(false);
+      expect(err.message).toBe(
+        `${LIVE_PATH} has ${totalPages} pages of live orders, more than the 50 this server reads; refusing to return a partial list. No state was changed.`,
+      );
+      expect(err.hint).toMatch(/tastytrade_search_orders/);
+      expect(seen).toHaveLength(1);
+    },
+  );
+
+  it("reads all 50 pages of a list exactly at the cap", async () => {
+    const rows = orderRows(50);
+    const { client, seen } = recordingClient((config) => {
+      const offset = params(config)["page-offset"] as number;
+      return {
+        data: { items: rows.slice(offset, offset + 1) },
+        pagination: { "total-items": 50, "total-pages": 50 },
+      };
+    });
+    expect(await client.getLiveOrders(ACCOUNT)).toEqual(rows);
     expect(seen).toHaveLength(50);
   });
 });
@@ -230,15 +252,50 @@ describe("live orders read while the list moves", () => {
   });
 
   it("is a retryable upstream_error, never a partial list, when the list keeps moving", async () => {
-    const { client, seen } = pagedServer((n) =>
-      n % 2 === 0 ? [A, B, C] : [C, A, B],
-    );
+    // Each read, a different order is pushed from page 0 onto page 1 between
+    // the two page reads, so no two reads see the same pages.
+    let request = 0;
+    const { client, seen } = recordingClient((config) => {
+      const read = Math.floor(request++ / 2);
+      return {
+        data: {
+          items:
+            params(config)["page-offset"] === 0
+              ? orderRows(2, read)
+              : [{ id: read + 1 }],
+        },
+        pagination: { "total-items": 3, "total-pages": 2 },
+      };
+    });
     const err = await errorOf(client.getLiveOrders(ACCOUNT));
     expect(err.code).toBe("upstream_error");
     expect(err.retryable).toBe(true);
     expect(err.message).toMatch(
       /changing too fast to read completely: it changed during each of 3 reads/,
     );
+    expect(err.hint).toBeUndefined();
+    expect(offsets(seen)).toEqual([0, 1, 0, 1, 0, 1]);
+  });
+
+  it("is retryable when the same order repeats on the same pages but the pages around it change", async () => {
+    // Order 1 is on pages 0 and 1 every read, but page 0's other order
+    // differs each read, so the list did change between reads.
+    let request = 0;
+    const { client, seen } = recordingClient((config) => {
+      const read = Math.floor(request++ / 2);
+      return {
+        data: {
+          items:
+            params(config)["page-offset"] === 0
+              ? [{ id: 1 }, { id: 100 + read }]
+              : [{ id: 1 }],
+        },
+        pagination: { "total-items": 3, "total-pages": 2 },
+      };
+    });
+    const err = await errorOf(client.getLiveOrders(ACCOUNT));
+    expect(err.retryable).toBe(true);
+    expect(err.message).toMatch(/it changed during each of 3 reads/);
     expect(offsets(seen)).toEqual([0, 1, 0, 1, 0, 1]);
   });
 
@@ -303,6 +360,13 @@ const rows450 = orderRows(450);
 const NO_BLOCK_SERVERS: Array<
   [string, "account" | "customer", () => PageReply]
 > = [
+  ...(["account", "customer"] as const).map(
+    (endpoint): [string, "account" | "customer", () => PageReply] => [
+      `an empty ${endpoint} page 0`,
+      endpoint,
+      () => () => ({ data: { items: [] } }),
+    ],
+  ),
   [
     "an unpaged customer list of 250 rows",
     "customer",
@@ -404,15 +468,6 @@ describe("live orders without a pagination block", () => {
     },
   );
 
-  it.each(["account", "customer"] as const)(
-    "returns an empty %s list from an empty page 0 with no block",
-    async (endpoint) => {
-      const { client, seen } = recordingClient(() => ({ data: { items: [] } }));
-      expect(await readLive(client, endpoint)).toEqual([]);
-      expect(seen).toHaveLength(1);
-    },
-  );
-
   it.each([false, "", 0, "x", []])(
     "refuses a pagination block of %p after one request",
     async (pagination) => {
@@ -434,6 +489,7 @@ describe("live orders without a pagination block", () => {
     [{ "total-items": 200, "total-pages": -1 }, "is not a whole number"],
     [{ "total-items": 200, "total-pages": 1.5 }, "is not a whole number"],
     [{ "total-items": 200, "total-pages": "1x" }, "is not a whole number"],
+    [{ "total-items": 200, "total-pages": "1" }, "is not a whole number"],
   ])(
     "refuses a pagination block of %p, whose total-pages %s, after one request",
     async (pagination, problem) => {
@@ -536,7 +592,7 @@ const NO_TOTAL_ITEMS: Array<[string, PageReply, string]> = [
     () => ({ data: { items: [] }, pagination: { "total-pages": 0 } }),
     "total-items is missing",
   ],
-  ...[null, -1, 2.5, "", "3x", Number.POSITIVE_INFINITY].map(
+  ...[null, -1, 2.5, "", "3x", "3", " 3 ", Number.POSITIVE_INFINITY].map(
     (totalItems): [string, PageReply, string] => [
       `a single page of 3 orders whose total-items is ${String(totalItems)}`,
       () => ({
@@ -678,19 +734,25 @@ const CONTRADICTIONS: Array<[string, PageReply, number[], RegExp]> = [
 describe("live orders checked against their own totals", () => {
   pinAcceptVersion("20261012");
 
-  it.each([
-    ["numbers", totals450],
-    ["strings", { "total-items": "450", "total-pages": "3" }],
-  ])(
-    "returns a list whose last page is short, with totals sent as %s",
-    async (_kind, pagination) => {
-      const { client, seen } = recordingClient((config) =>
-        pageOf(rows450, config, pagination),
-      );
-      expect(await client.getLiveOrders(ACCOUNT)).toEqual(rows450);
-      expect(offsets(seen)).toEqual([0, 1, 2]);
-    },
-  );
+  it("returns a list whose last page is short", async () => {
+    const { client, seen } = recordingClient((config) =>
+      pageOf(rows450, config, totals450),
+    );
+    expect(await client.getLiveOrders(ACCOUNT)).toEqual(rows450);
+    expect(offsets(seen)).toEqual([0, 1, 2]);
+  });
+
+  it("refuses totals sent as numeric strings, which the API documents as integers", async () => {
+    const { client, seen } = recordingClient((config) =>
+      pageOf(rows450, config, { "total-items": "450", "total-pages": "3" }),
+    );
+    const err = await errorOf(client.getLiveOrders(ACCOUNT));
+    expect(err.retryable).toBe(false);
+    expect(err.message).toContain(
+      "with a pagination block whose total-items is not a whole number of 0 or more and whose total-pages is not a whole number of 0 or more",
+    );
+    expect(seen).toHaveLength(1);
+  });
 
   it("returns a list whose last page comes back empty when total-items agrees", async () => {
     const rows = orderRows(400);
@@ -704,7 +766,6 @@ describe("live orders checked against their own totals", () => {
   it.each([
     { "total-items": 0, "total-pages": 0 },
     { "total-items": 0, "total-pages": 1 },
-    { "total-items": "0", "total-pages": "0" },
   ])(
     "returns an empty list from an empty page 0 whose block is %p",
     async (pagination) => {
@@ -846,20 +907,57 @@ describe("live orders holding the same order twice in one response", () => {
     expect(seen).toHaveLength(3);
   });
 
-  it("still treats an id seen on two different pages as the list moving", async () => {
-    // Page 1 repeats page 0's last order on every read: a list moving the
-    // same way each time, so the read is retryable.
-    const { client, seen } = recordingClient((config) => ({
-      data: {
-        items: params(config)["page-offset"] === 0 ? orderRows(2) : [{ id: 1 }],
-      },
-      pagination: { "total-items": 3, "total-pages": 2 },
-    }));
-    const err = await errorOf(client.getLiveOrders(ACCOUNT));
-    expect(err.retryable).toBe(true);
-    expect(err.message).toMatch(/it changed during each of 3 reads/);
-    expect(offsets(seen)).toEqual([0, 1, 0, 1, 0, 1]);
-  });
+  it.each<[string, PageReply, string]>([
+    [
+      "page 1 repeats page 0's last order",
+      (config) => ({
+        data: {
+          items:
+            params(config)["page-offset"] === 0 ? orderRows(2) : [{ id: 1 }],
+        },
+        pagination: { "total-items": 3, "total-pages": 2 },
+      }),
+      "order 1 came back on page 0 and again on page 1",
+    ],
+    [
+      "the server ignores page-offset and sends page 0 again",
+      () => ({
+        data: { items: orderRows(200) },
+        pagination: { "total-items": 350, "total-pages": 2 },
+      }),
+      "order 0 came back on page 0 and again on page 1",
+    ],
+    [
+      "page 1 is sent with different totals from page 0",
+      (config) => ({
+        data: {
+          items:
+            params(config)["page-offset"] === 0 ? orderRows(2) : [{ id: 2 }],
+        },
+        pagination: {
+          "total-items": params(config)["page-offset"] === 0 ? 3 : 4,
+          "total-pages": 2,
+        },
+      }),
+      "page 1 came with total-items 4 and total-pages 2, but page 0 with total-items 3 and total-pages 2",
+    ],
+  ])(
+    "refuses as not retryable pages that disagree the same way on every read: %s",
+    async (_name, reply, detail) => {
+      // Every read gets the same pages, so the list did not change between
+      // reads and reading it again cannot help.
+      const { client, seen } = recordingClient(reply);
+      const err = await errorOf(client.getLiveOrders(ACCOUNT));
+      expect(err.code).toBe("upstream_error");
+      expect(err.retryable).toBe(false);
+      expect(err.message).toBe(
+        `The tastytrade API's pages of ${LIVE_PATH} did not agree with each other: ${detail}, the same on each of 3 reads, so it cannot be told whether every order came back. No partial list is returned and no state was changed.`,
+      );
+      expect(err.message).not.toMatch(BLAMES_A_MOVING_LIST);
+      expect(err.hint).toMatch(/tastytrade_search_orders/);
+      expect(offsets(seen)).toEqual([0, 1, 0, 1, 0, 1]);
+    },
+  );
 });
 
 describe("live orders by API version", () => {
@@ -883,6 +981,52 @@ describe("live orders by API version", () => {
       expect(seen[0].headers["Accept-Version"]).toBe(pin);
     },
   );
+
+  it.each(["", "   "])(
+    "treats a TASTYTRADE_ACCEPT_VERSION of %p as unset: sends today's date and walks the customer list",
+    async (pin) => {
+      jest.useFakeTimers();
+      jest.setSystemTime(new Date("2026-12-07T15:00:00.000Z"));
+      try {
+        process.env.TASTYTRADE_ACCEPT_VERSION = pin;
+        const { client, seen } = recordingClient(() => ({
+          data: { items: [] },
+          pagination: { "total-items": 0, "total-pages": 0 },
+        }));
+        expect(
+          await client.getCustomerLiveOrders("me", customerParams),
+        ).toEqual([]);
+        expect(seen).toHaveLength(1);
+        expect(seen[0].headers["Accept-Version"]).toBe("20261207");
+        expect(params(seen[0])).toEqual({
+          "account-numbers[]": [ACCOUNT],
+          "per-page": 200,
+          "page-offset": 0,
+        });
+      } finally {
+        jest.useRealTimers();
+      }
+    },
+  );
+
+  it("trims a padded TASTYTRADE_ACCEPT_VERSION before comparing it, so it walks the list the API pages", async () => {
+    // Untrimmed, " 20261012 " sorts before "20261012" and would take the
+    // unpaged read, while the header the API gets is 20261012.
+    process.env.TASTYTRADE_ACCEPT_VERSION = " 20261012 ";
+    const { client, seen } = recordingClient(() => ({
+      data: { items: orderRows(3) },
+      pagination: { "total-items": 3, "total-pages": 1 },
+    }));
+    expect(await client.getCustomerLiveOrders("me", customerParams)).toEqual(
+      orderRows(3),
+    );
+    expect(seen[0].headers["Accept-Version"]).toBe("20261012");
+    expect(params(seen[0])).toEqual({
+      "account-numbers[]": [ACCOUNT],
+      "per-page": 200,
+      "page-offset": 0,
+    });
+  });
 
   it("walks the customer list from 20261012", async () => {
     const { client, seen } = recordingClient(() => ({
@@ -911,20 +1055,25 @@ describe("live orders by API version", () => {
       expect(seen).toHaveLength(1);
     });
 
-    it("refuses a customer list whose block names more than one page", async () => {
-      const { client, seen } = recordingClient(() => ({
-        data: { items: orderRows(200) },
-        pagination: { "total-items": 450, "total-pages": 3 },
-      }));
-      const err = await errorOf(
-        client.getCustomerLiveOrders("me", customerParams),
-      );
-      expect(err.code).toBe("upstream_error");
-      expect(err.retryable).toBe(false);
-      expect(err.message).toMatch(/returns this list in one response/);
-      expect(err.hint).toMatch(/tastytrade_search_orders/);
-      expect(seen).toHaveLength(1);
-    });
+    it.each([{ "total-items": 450, "total-pages": 3 }, { "total-pages": 2 }])(
+      "refuses a customer list whose block names more than one page, %p",
+      async (pagination) => {
+        const { client, seen } = recordingClient(() => ({
+          data: { items: orderRows(200) },
+          pagination,
+        }));
+        const err = await errorOf(
+          client.getCustomerLiveOrders("me", customerParams),
+        );
+        expect(err.code).toBe("upstream_error");
+        expect(err.retryable).toBe(false);
+        expect(err.message).toBe(
+          `The tastytrade API answered /customers/me/orders/live with ${pagination["total-pages"]} pages, although API version 20250813, which TASTYTRADE_ACCEPT_VERSION=20250813 selects, returns this list in one response. No partial list is returned and no state was changed.`,
+        );
+        expect(err.hint).toMatch(/tastytrade_search_orders/);
+        expect(seen).toHaveLength(1);
+      },
+    );
 
     const shortOfItsTotal = () => ({
       data: { items: orderRows(100) },

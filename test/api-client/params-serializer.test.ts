@@ -75,8 +75,16 @@ function createRecorder() {
       query,
       hadSerializer: typeof serializer === "function",
     });
+    // The live-order reads accept a page only through its pagination block,
+    // which the API sends with every page, an empty list's included.
+    const liveOrders = (config.url ?? "").endsWith("/orders/live");
     return Promise.resolve({
-      data: { data: { items: [] } },
+      data: liveOrders
+        ? {
+            data: { items: [] },
+            pagination: { "total-items": 0, "total-pages": 0 },
+          }
+        : { data: { items: [] } },
       status: 200,
       statusText: "200",
       headers: new AxiosHeaders({ "content-type": "application/json" }),
