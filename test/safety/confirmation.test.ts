@@ -11,8 +11,11 @@ import {
   consumeToken,
   canonicalize,
   _resetTokensForTest,
+  _retiredCountForTest,
   _tokenCountForTest,
+  RETIRED_MAX,
 } from "../../src/safety/confirmation.js";
+import { TOOL_METADATA } from "../../src/mcp-server/tool-metadata.js";
 import {
   isToolErrorException,
   type ToolError,
@@ -257,6 +260,11 @@ describe("token TTL (60s)", () => {
     expect(a.code).toBe(b.code);
     expect(a.code).toBe("dry_run_required");
     expect(a.retryable).toBe(false);
+    // The wording agrees too, and says only what is true of an expired token.
+    expect(a.message).toBe(b.message);
+    expect(a.message).toBe(
+      "No usable confirmation token for this call: this one expired before it was used, so nothing was submitted with it.",
+    );
     // The TTL has to survive the merge, or an agent that just obtained a token
     // has no way to learn why it is already gone.
     expect(a.hint).toMatch(/60 seconds/);
@@ -615,5 +623,193 @@ describe("the request-target binding", () => {
         path: SUBMIT.path,
       }).action,
     ).toBe("replace_order");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// What a refusal says about a token that is no longer live.
+//
+// A token that a submit already used is the one case where a new dry-run and
+// submit can duplicate an order: the caller may have lost the first response.
+// That refusal must send the caller to its live orders first. The others must
+// say only what the store knows, and none of them may claim more.
+// ---------------------------------------------------------------------------
+
+describe("the refusal for a token that is no longer live", () => {
+  const prose = (e: ToolError) => `${e.message} ${e.hint ?? ""}`;
+  const refusedAgain = (token: unknown, action = "place_order") =>
+    refusalOf(() =>
+      consumeToken(token as string, action, ARGS, BOUND_TARGETS.submit),
+    );
+  const spentBySubmit = (action = "place_order") => {
+    const issued = issueToken(action, {}, ARGS, BOUND_TARGETS);
+    consumeToken(issued.token, action, ARGS, BOUND_TARGETS.submit);
+    return issued.token;
+  };
+
+  /** Every tool a refusal names, so none of them can be made up. */
+  const namedTools = (e: ToolError) => [
+    ...new Set(prose(e).match(/\btastytrade_[a-z_]+/g) ?? []),
+  ];
+
+  it("says a used token's order may already be placed, and to read live orders before any dry-run", () => {
+    const refusal = refusedAgain(spentBySubmit());
+    const hint = refusal.hint ?? "";
+
+    expect(refusal.code).toBe("dry_run_required");
+    expect(refusal.retryable).toBe(false);
+    expect(refusal.message).toContain(
+      "an earlier tastytrade_place_order call already used this one",
+    );
+    expect(refusal.message).toContain("the order may already have been placed");
+    expect(refusal.message).toContain("Do not dry-run again yet.");
+    expect(hint).toMatch(
+      /^First read tastytrade_get_live_orders for this account and look for the order, by the external_identifier you sent if you sent one\./,
+    );
+    expect(hint).toContain("read again a little later");
+    expect(hint).toContain("not an idempotency key");
+    expect(hint.indexOf("tastytrade_get_live_orders")).toBeLessThan(
+      hint.indexOf("tastytrade_dry_run_order"),
+    );
+    expect(hint).toMatch(
+      /Only if it did nothing, call tastytrade_dry_run_order /,
+    );
+    // None of the other cases' claims, each of which would be false here.
+    expect(prose(refusal)).not.toMatch(
+      /never issued|expired|nothing was submitted|none was passed|no record/,
+    );
+  });
+
+  it.each([
+    [
+      "place_order",
+      "tastytrade_get_live_orders",
+      "the order may already have been placed",
+    ],
+    [
+      "place_complex_order",
+      "tastytrade_get_live_complex_orders",
+      "the order may already have been placed",
+    ],
+    [
+      "replace_order",
+      "tastytrade_get_live_orders",
+      "the change may already have been made",
+    ],
+    [
+      "edit_order",
+      "tastytrade_get_live_orders",
+      "the change may already have been made",
+    ],
+    [
+      "edit_complex_order",
+      "tastytrade_get_live_complex_orders",
+      "the change may already have been made",
+    ],
+  ])(
+    "a used %s token sends the caller to %s first",
+    (action, liveRead, mayHave) => {
+      const refusal = refusedAgain(spentBySubmit(action), action);
+      const hint = refusal.hint ?? "";
+      expect(refusal.message).toContain(
+        `tastytrade_${action} call already used`,
+      );
+      expect(refusal.message).toContain(mayHave);
+      expect(hint.startsWith(`First read ${liveRead} `)).toBe(true);
+      expect(hint).toContain(
+        "Only if it did nothing, call tastytrade_dry_run_",
+      );
+      // Only place_order can have sent an identifier.
+      expect(/external_identifier/.test(hint)).toBe(action === "place_order");
+      expect(namedTools(refusal).filter((t) => !TOOL_METADATA[t])).toEqual([]);
+    },
+  );
+
+  it("names the call that used the token, and the dry-run of the call now being made", () => {
+    const refusal = refusedAgain(spentBySubmit("place_order"), "replace_order");
+    expect(refusal.message).toContain(
+      "an earlier tastytrade_place_order call already used this one",
+    );
+    expect(refusal.message).toContain("the order may already have been placed");
+    expect(refusal.hint).toContain("call tastytrade_dry_run_replace_order ");
+  });
+
+  it.each([
+    [
+      "changed args",
+      (t: string) =>
+        consumeToken(t, "place_order", LIVE_ARGS, BOUND_TARGETS.submit),
+      "place_order",
+    ],
+    [
+      "the wrong action",
+      (t: string) => consumeToken(t, "edit_order", ARGS, BOUND_TARGETS.submit),
+      "edit_order",
+    ],
+    [
+      "the wrong target",
+      (t: string) =>
+        consumeToken(t, "place_order", ARGS, { method: "PUT", path: "/x" }),
+      "place_order",
+    ],
+  ])(
+    "says nothing was sent with a token a call with %s burned",
+    (_label, burn, burnedBy) => {
+      const issued = issueToken("place_order", {}, ARGS, BOUND_TARGETS);
+      refusalOf(() => burn(issued.token));
+      const refusal = refusedAgain(issued.token);
+      expect(refusal.code).toBe("dry_run_required");
+      expect(refusal.message).toContain(
+        `an earlier tastytrade_${burnedBy} call presented this one and was refused before anything was sent, so nothing was submitted with it.`,
+      );
+      expect(prose(refusal)).not.toMatch(/may already have been|live orders/);
+      expect(refusal.hint).toMatch(/^Call tastytrade_dry_run_order /);
+    },
+  );
+
+  it("says a token no call presented was not sent", () => {
+    for (const omitted of [undefined, null, ""]) {
+      const refusal = refusedAgain(omitted);
+      expect(refusal.message).toBe(
+        "No usable confirmation token for this call: none was passed.",
+      );
+      expect(refusal.hint).toMatch(/^Call tastytrade_dry_run_order /);
+    }
+  });
+
+  it("says it has no record of an unknown token, and to check live orders if it was used before", () => {
+    const refusal = refusedAgain("not-a-token-this-server-issued");
+    const hint = refusal.hint ?? "";
+    expect(refusal.message).toContain("this server has no record of it");
+    expect(refusal.message).toContain("forgotten when the server restarts");
+    expect(hint).toMatch(
+      /^If you already submitted with this token, the order may already have been placed: read tastytrade_get_live_orders for this account first/,
+    );
+    expect(hint.indexOf("tastytrade_get_live_orders")).toBeLessThan(
+      hint.indexOf("tastytrade_dry_run_order"),
+    );
+    expect(prose(refusal)).not.toMatch(/already used|expired before/);
+  });
+
+  it("forgets a used token after 24 hours, and then says it has no record", () => {
+    jest.useFakeTimers();
+    try {
+      const token = spentBySubmit();
+      jest.advanceTimersByTime(24 * 60 * 60_000);
+      expect(refusedAgain(token).message).toContain("already used this one");
+      jest.advanceTimersByTime(1);
+      expect(refusedAgain(token).message).toContain("no record of it");
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it("keeps at most RETIRED_MAX records, dropping the oldest first", () => {
+    const first = spentBySubmit();
+    let last = first;
+    for (let i = 0; i < RETIRED_MAX; i++) last = spentBySubmit();
+    expect(_retiredCountForTest()).toBe(RETIRED_MAX);
+    expect(refusedAgain(first).message).toContain("no record of it");
+    expect(refusedAgain(last).message).toContain("already used this one");
   });
 });

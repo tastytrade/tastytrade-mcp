@@ -27,6 +27,7 @@ import type { Harness, RecordedRequest, Route } from "./harness.js";
 import { _resetRateLimitsForTest } from "../../src/safety/rate-limit.js";
 import { _resetTokensForTest } from "../../src/safety/confirmation.js";
 import { MCP_ORDER_SOURCE } from "../../src/mcp-server/index.js";
+import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv-provider.js";
 
 /**
  * Order searches that name no start get one 30 days back from today (UTC), so
@@ -1036,6 +1037,293 @@ describe("single order: dry_run_order -> place_order", () => {
     expect(err.code).toBe("dry_run_required");
     // The gate is closed upstream of HTTP: nothing at all was sent.
     expect(trace(h)).toEqual([]);
+  });
+});
+
+describe("single order: external_identifier", () => {
+  const DRY_RUN_URL = `/accounts/${ACCT}/orders/dry-run`;
+  const ORDERS_URL = `/accounts/${ACCT}/orders`;
+  const PLACED_ID = 1075999;
+  const WITH_ID = { ...ORDER_ARGS, external_identifier: "intent-A" };
+
+  /** The order as tastytrade returns it once it has been sent an identifier. */
+  const ECHOED_ORDER = {
+    ...DRY_RUN_ORDER_REPLY.order,
+    id: PLACED_ID,
+    status: "Routed",
+    "external-identifier": "intent-A",
+  };
+
+  function placeRoutes(): Route[] {
+    return [
+      ...sanityRoutes(),
+      {
+        matcher: DRY_RUN_URL,
+        method: "POST",
+        reply: { data: DRY_RUN_ORDER_REPLY },
+      },
+      {
+        matcher: ORDERS_URL,
+        method: "POST",
+        reply: { data: { order: ECHOED_ORDER, warnings: [] } },
+      },
+      {
+        matcher: `${ORDERS_URL}/${PLACED_ID}`,
+        method: "GET",
+        reply: { data: ECHOED_ORDER },
+      },
+    ];
+  }
+
+  async function tokenFor(harness: Harness, args: object): Promise<string> {
+    const dry = (await callOk(
+      harness,
+      "tastytrade_dry_run_order",
+      args as Record<string, unknown>,
+    )) as { confirmation_token: string };
+    expect(typeof dry.confirmation_token).toBe("string");
+    return dry.confirmation_token;
+  }
+
+  it("sends external-identifier on both the dry-run and the live body", async () => {
+    h = await createHarness({ routes: placeRoutes() });
+
+    const token = await tokenFor(h, WITH_ID);
+    await callOk(h, "tastytrade_place_order", {
+      ...WITH_ID,
+      confirmation_token: token,
+    });
+
+    const dry = requestFor(h, "POST", DRY_RUN_URL);
+    const live = requestFor(h, "POST", ORDERS_URL);
+    expect(dry.body).toEqual({
+      ...ORDER_BODY,
+      "external-identifier": "intent-A",
+    });
+    expect(live.body).toEqual(dry.body);
+    expectKebabOnly(live);
+  });
+
+  it("returns the echoed identifier on the placed order and on get_order", async () => {
+    h = await createHarness({ routes: placeRoutes() });
+
+    const token = await tokenFor(h, WITH_ID);
+    const placed = (await callOk(h, "tastytrade_place_order", {
+      ...WITH_ID,
+      confirmation_token: token,
+    })) as { upstream: { order: Record<string, unknown> } };
+    const read = (await callOk(h, "tastytrade_get_order", {
+      account_number: ACCT,
+      order_id: String(PLACED_ID),
+    })) as Record<string, unknown>;
+
+    expect(placed.upstream.order["external-identifier"]).toBe("intent-A");
+    expect(read["external-identifier"]).toBe("intent-A");
+  });
+
+  it("accepts a 64-character identifier and sends it unchanged on both bodies", async () => {
+    h = await createHarness({ routes: placeRoutes() });
+    const longest = "0123456789abcdef".repeat(4);
+    expect(longest).toHaveLength(64);
+    const args = { ...ORDER_ARGS, external_identifier: longest };
+
+    const token = await tokenFor(h, args);
+    await callOk(h, "tastytrade_place_order", {
+      ...args,
+      confirmation_token: token,
+    });
+
+    for (const url of [DRY_RUN_URL, ORDERS_URL]) {
+      const body = requestFor(h, "POST", url).body as Record<string, unknown>;
+      expect(body["external-identifier"]).toBe(longest);
+    }
+  });
+
+  it("accepts each allowed punctuation mark", async () => {
+    h = await createHarness({ routes: placeRoutes() });
+
+    await callOk(h, "tastytrade_dry_run_order", {
+      ...ORDER_ARGS,
+      external_identifier: "A.b_C:d-9",
+    });
+
+    const body = requestFor(h, "POST", DRY_RUN_URL).body as Record<
+      string,
+      unknown
+    >;
+    expect(body["external-identifier"]).toBe("A.b_C:d-9");
+  });
+
+  /** Every printable ASCII character outside A-Z, a-z, 0-9, '.', '_', ':', '-'. */
+  const OUTSIDE_THE_SET = Array.from({ length: 0x7f - 0x20 }, (_, i) =>
+    String.fromCharCode(0x20 + i),
+  ).filter(
+    (c) =>
+      !"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._:-".includes(
+        c,
+      ),
+  );
+
+  it("refuses every other printable ASCII character before any request", async () => {
+    // A floor, so an empty list cannot pass this vacuously.
+    expect(OUTSIDE_THE_SET.length).toBe(29);
+    h = await createHarness({ routes: placeRoutes() });
+
+    const notRefused: string[] = [];
+    for (const c of OUTSIDE_THE_SET) {
+      const err = await callError(h, "tastytrade_dry_run_order", {
+        ...ORDER_ARGS,
+        external_identifier: `a${c}b`,
+      }).catch(() => null);
+      if (
+        err?.code !== "validation" ||
+        !/external_identifier/.test(err.message)
+      )
+        notRefused.push(c);
+    }
+
+    expect(notRefused).toEqual([]);
+    expect(trace(h)).toEqual([]);
+  });
+
+  const BAD_IDENTIFIERS: Array<[string, unknown]> = [
+    ["empty", ""],
+    ["containing a space", "a b"],
+    ["65 characters long", "x".repeat(65)],
+    ["null", null],
+    ["a number", 42],
+    ["containing a newline", "a\nb"],
+    ["containing <", "a<b"],
+    ['containing "', 'a"b'],
+    ["containing {", "a{b"],
+  ];
+
+  it.each(BAD_IDENTIFIERS)(
+    "dry_run_order refuses an identifier that is %s before any request",
+    async (_label, value) => {
+      h = await createHarness({ routes: placeRoutes() });
+
+      const err = await callError(h, "tastytrade_dry_run_order", {
+        ...ORDER_ARGS,
+        external_identifier: value,
+      });
+
+      expect(err.code).toBe("validation");
+      expect(err.message).toMatch(/external_identifier/);
+      expect(trace(h)).toEqual([]);
+    },
+  );
+
+  it.each(BAD_IDENTIFIERS)(
+    "place_order refuses an identifier that is %s without spending the token",
+    async (_label, value) => {
+      h = await createHarness({ routes: placeRoutes() });
+
+      const token = await tokenFor(h, WITH_ID);
+      const err = await callError(h, "tastytrade_place_order", {
+        ...ORDER_ARGS,
+        external_identifier: value,
+        confirmation_token: token,
+      });
+      expect(err.code).toBe("validation");
+      expect(err.message).toMatch(/external_identifier/);
+      expect(trace(h)).toEqual([`POST ${DRY_RUN_URL}`]);
+
+      // The refusal ran before the token was consumed, so the same token
+      // still places the order the dry-run approved.
+      await callOk(h, "tastytrade_place_order", {
+        ...WITH_ID,
+        confirmation_token: token,
+      });
+      expect(trace(h)).toContain(`POST ${ORDERS_URL}`);
+    },
+  );
+
+  it.each(["tastytrade_dry_run_order", "tastytrade_place_order"])(
+    "%s advertises exactly the limits the server enforces",
+    async (tool) => {
+      // The runtime check reads these same limits, so a widened schema would
+      // widen both and pass every runtime test. These values pin the schema.
+      h = await createHarness();
+      const { tools } = await h.client.listTools();
+      const schema = tools.find((t) => t.name === tool)?.inputSchema as {
+        properties?: Record<string, any>;
+      };
+      const property = schema?.properties?.external_identifier;
+      expect(property).toBeDefined();
+      const validate = new AjvJsonSchemaValidator().getValidator(property);
+      const passes = (v: unknown) => validate(v).valid;
+
+      const allowed = ["a", "A.b_C:d-9", "0123456789abcdef".repeat(4)];
+      expect(allowed.filter((v) => !passes(v))).toEqual([]);
+      const refused = [
+        "x".repeat(65),
+        "aéb",
+        ...OUTSIDE_THE_SET.map((c) => `a${c}b`),
+        ...BAD_IDENTIFIERS.map(([, v]) => v),
+      ];
+      expect(refused.filter(passes)).toEqual([]);
+      expect(property.description).toContain(
+        `${property.minLength}-${property.maxLength} characters from A-Z, a-z, 0-9, '.', '_', ':' and '-'`,
+      );
+    },
+  );
+
+  it("tells a repeat of a place_order that already used its token to read live orders before any new dry-run", async () => {
+    // The caller's own request timer can fire after the order was sent. The
+    // order is placed, the caller never sees it, and repeats the same call.
+    h = await createHarness({ routes: placeRoutes() });
+    const token = await tokenFor(h, WITH_ID);
+    const args = { ...WITH_ID, confirmation_token: token };
+    await callOk(h, "tastytrade_place_order", args);
+
+    const err = (await callError(h, "tastytrade_place_order", args)) as {
+      code: string;
+      message: string;
+      retryable?: boolean;
+      hint?: string;
+    };
+    const hint = err.hint ?? "";
+
+    expect(err.code).toBe("dry_run_required");
+    expect(err.retryable).toBe(false);
+    expect(err.message).toContain("the order may already have been placed");
+    expect(hint).toMatch(
+      /^First read tastytrade_get_live_orders for this account and look for the order, by the external_identifier you sent/,
+    );
+    expect(hint.indexOf("tastytrade_get_live_orders")).toBeLessThan(
+      hint.indexOf("tastytrade_dry_run_order"),
+    );
+    expect(`${err.message} ${hint}`).not.toMatch(
+      /never issued|expired|no record/,
+    );
+    // The repeat sent nothing.
+    expect(trace(h).filter((t) => t === `POST ${ORDERS_URL}`)).toHaveLength(1);
+  });
+
+  it("place_order says the token is not an idempotency key, and names the identifier", async () => {
+    // The token stops one token being replayed and nothing more. tastytrade
+    // does not deduplicate orders, so an agent that reads a fresh token as a
+    // retry guard can place the same order twice. The advertised description
+    // must say that, and say what to send instead.
+    h = await createHarness();
+    const { tools } = await h.client.listTools();
+    const description =
+      tools.find((t) => t.name === "tastytrade_place_order")?.description ?? "";
+
+    const sentences = description
+      .split(/(?<=\.)\s+/)
+      .filter((s) => /idempotency key/i.test(s));
+    expect(sentences).toHaveLength(1);
+    const [sentence] = sentences;
+    expect(sentence).toMatch(/\bis NOT an idempotency key\b/);
+    expect(sentence).toMatch(/\btastytrade does not deduplicate orders\b/);
+    expect(sentence).toMatch(
+      /a fresh dry-run plus place submits a second order/,
+    );
+    expect(sentence).toMatch(
+      /pass a unique `external_identifier` per intended order/,
+    );
   });
 });
 

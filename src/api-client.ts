@@ -209,8 +209,10 @@ const WRITE_OUTCOME_UNKNOWN_ORDER =
   WRITE_OUTCOME_UNKNOWN_PREFIX +
   "Do NOT resubmit it — a resubmission could duplicate the order or the cancel. " +
   "Read the live state first (tastytrade_get_live_orders for this account, or " +
-  "tastytrade_get_orders for a wider window, plus tastytrade_get_positions if a " +
-  "fill is possible) and reconcile against what you find before doing anything else.";
+  "tastytrade_search_orders for a wider window, plus tastytrade_get_positions if a " +
+  "fill is possible) and reconcile against what you find before doing anything else. " +
+  "If you sent an external_identifier with tastytrade_place_order, look for an " +
+  "order carrying it.";
 
 const WRITE_OUTCOME_UNKNOWN_OTHER =
   WRITE_OUTCOME_UNKNOWN_PREFIX +
@@ -235,11 +237,16 @@ const WRITE_RECONCILE_PREFIX =
 const WRITE_RECONCILE_HINT_ORDER =
   WRITE_RECONCILE_PREFIX +
   "Establish what actually happened first: read the account's live orders, and " +
-  "its positions if a fill was possible. If the order is absent from live state " +
-  "it was never accepted and may be placed again from scratch — which needs a " +
-  "fresh dry-run and a new confirmation token, since the one you used was " +
-  "consumed before this request was sent. If it IS present, the request landed; " +
-  "do not send it again.";
+  "its positions if a fill was possible. If you sent an external_identifier " +
+  "with tastytrade_place_order, look for an order carrying it. A read taken " +
+  "straight after this error can miss an order the broker is still accepting, " +
+  "so treat the order as absent only when a read taken later, not immediately, " +
+  "covers every page of results, not just the first. If it is absent from such " +
+  "a read, treat it as never accepted: it may be placed again from scratch, " +
+  "which needs a fresh dry-run and a new confirmation token, since the one you " +
+  "used was consumed before this request was sent. If you sent an " +
+  "external_identifier, reuse the same one when you place it again. If it IS " +
+  "present, the request landed; do not send it again.";
 
 const WRITE_RECONCILE_HINT_OTHER =
   WRITE_RECONCILE_PREFIX +

@@ -173,6 +173,16 @@ describe("buildOrderBody — snake_case → kebab-case", () => {
     expect(body.legs).toEqual([]);
   });
 
+  it("sends external_identifier as external-identifier, and no key without one", () => {
+    const base = { time_in_force: "Day", order_type: "Market", legs: [] };
+    expect(
+      buildOrderBody({ ...base, external_identifier: "intent-7f3c" })[
+        "external-identifier"
+      ],
+    ).toBe("intent-7f3c");
+    expect("external-identifier" in buildOrderBody(base)).toBe(false);
+  });
+
   it("stamps the MCP order source, which the caller cannot override", () => {
     // Server-side attribution: `source` is a documented optional field on the
     // order request body (open-api-spec/orders.md). It is set here rather than
@@ -295,8 +305,9 @@ describe("provenance is discoverable from the read side", () => {
   /**
    * Setting `source` on submit is only half of "we can tell where an order came
    * from". The other half is that somebody reading orders back knows the field
-   * exists and what value to look for. `source` is the only provenance the read
-   * side carries, so the note is pinned per tool rather than trusted.
+   * exists and what value to look for. `source` and `external-identifier` are
+   * the only provenance the read side carries, so the note is pinned per tool
+   * rather than trusted.
    */
   const ORDER_READS = [
     "tastytrade_search_orders",
@@ -313,8 +324,42 @@ describe("provenance is discoverable from the read side", () => {
     const description = TOOL_METADATA[name]?.description ?? "";
     expect(description).toContain("PROVENANCE:");
     expect(description).toContain("tastytrade-mcp/<version>");
-    // And the read side is described as carrying `source` only.
-    expect(description).toMatch(/only provenance the read side carries/);
+    // And the read side is described as carrying `source` and the caller's
+    // identifier, which is absent when none was sent.
+    expect(description).toContain(
+      "`source` and `external-identifier` are the only provenance the read side carries",
+    );
+    expect(description).toMatch(
+      /`external-identifier` is echoed when the order was placed with one, and absent otherwise/,
+    );
+  });
+
+  /** Every `external-identifier` property declared anywhere in a schema. */
+  function identifierProperties(node: unknown, found: unknown[] = []) {
+    if (node !== null && typeof node === "object") {
+      const props = (node as { properties?: Record<string, unknown> })
+        .properties;
+      if (props && "external-identifier" in props) {
+        found.push(props["external-identifier"]);
+      }
+      for (const child of Object.values(node)) {
+        identifierProperties(child, found);
+      }
+    }
+    return found;
+  }
+
+  it.each([
+    ...ORDER_READS,
+    "tastytrade_get_complex_order",
+    "tastytrade_place_order",
+    "tastytrade_dry_run_order",
+  ])("%s lists the echoed external-identifier in its output schema", (name) => {
+    const found = identifierProperties(TOOL_METADATA[name]?.outputSchema);
+    expect(found.length).toBeGreaterThan(0);
+    for (const property of found) {
+      expect(property).toMatchObject({ type: "string" });
+    }
   });
 
   it("names a value that matches what the builders actually send", () => {
@@ -322,6 +367,27 @@ describe("provenance is discoverable from the read side", () => {
     // half that keeps that true if the stamp is ever renamed.
     const base = { time_in_force: "Day", order_type: "Market", legs: [] };
     expect(buildOrderBody(base).source).toMatch(/^tastytrade-mcp\//);
+  });
+});
+
+describe("the live-order reads say how they know the list is complete", () => {
+  /**
+   * The unknown-outcome advice tells an agent to read live orders before
+   * placing again, and to count an order as absent only after a read of every
+   * page. Both reads claim every order. That holds only because the server
+   * walks every page, checks the count against total-items and refuses a list
+   * it cannot show is complete, so each description must say all three.
+   */
+  it.each([
+    "tastytrade_get_live_orders",
+    "tastytrade_get_customer_live_orders",
+  ])("%s", (name) => {
+    const description = TOOL_METADATA[name]?.description ?? "";
+    expect(description).toMatch(/\breturns every order\b/i);
+    expect(description).toContain("this server fetches every page");
+    expect(description).toContain("total-items the API sends with each page");
+    expect(description).toContain("no partial list is ever returned");
+    expect(description).not.toMatch(/\bunpaginated\b|\breads one page\b/i);
   });
 });
 

@@ -113,6 +113,45 @@ export interface ConfirmationToken {
 
 const tokens = new Map<string, ConfirmationToken>();
 
+/**
+ * Why a token stopped being usable, kept so that a later call presenting it is
+ * told what this store knows. "used" means a submit passed the token check and
+ * may have sent its request, which is the one case where a new dry-run and
+ * submit can duplicate an order.
+ */
+type RetiredReason = "used" | "refused" | "expired";
+
+interface RetiredToken {
+  reason: RetiredReason;
+  /** The action of the call that used or was refused the token. */
+  action: string;
+  retiredAtMono: number;
+}
+
+/**
+ * How long, and how many, retired tokens are remembered. In memory only, like
+ * the live store, so a restart forgets them; the refusal for an unknown token
+ * says so.
+ */
+const RETIRED_TTL_MS = 24 * 60 * 60_000;
+export const RETIRED_MAX = 10_000;
+
+const retired = new Map<string, RetiredToken>();
+
+function retire(
+  token: string,
+  reason: RetiredReason,
+  action: string,
+  nowMono: number,
+): void {
+  retired.set(token, { reason, action, retiredAtMono: nowMono });
+  while (retired.size > RETIRED_MAX) {
+    const oldest = retired.keys().next().value;
+    if (oldest === undefined) break;
+    retired.delete(oldest);
+  }
+}
+
 function sha256(input: string): string {
   return createHash("sha256").update(input).digest("hex");
 }
@@ -164,7 +203,16 @@ function isExpired(
  */
 function sweep(nowMono: number, nowWall: number) {
   for (const [k, v] of tokens) {
-    if (isExpired(v, nowMono, nowWall)) tokens.delete(k);
+    if (isExpired(v, nowMono, nowWall)) {
+      tokens.delete(k);
+      retire(k, "expired", v.action, nowMono);
+    }
+  }
+  // Oldest first, because entries are added in time order, so the first one
+  // still inside its window ends the walk.
+  for (const [k, v] of retired) {
+    if (nowMono - v.retiredAtMono <= RETIRED_TTL_MS) break;
+    retired.delete(k);
   }
 }
 
@@ -250,6 +298,105 @@ function dryRunToolFor(action: string): string {
   return `tastytrade_dry_run_${action.replace(/^place_/, "")}`;
 }
 
+/** The read that lists today's orders of the kind `action` submits. */
+function liveReadFor(action: string): string {
+  return action.includes("complex")
+    ? "tastytrade_get_live_complex_orders"
+    : "tastytrade_get_live_orders";
+}
+
+/** What an earlier `action` call may already have done. */
+function mayHaveDone(action: string): string {
+  return action.startsWith("place_")
+    ? "the order may already have been placed"
+    : "the change may already have been made";
+}
+
+/** What to look for in {@link liveReadFor} to tell whether it did. */
+function lookFor(action: string): string {
+  if (action === "place_order") {
+    return "look for the order, by the external_identifier you sent if you sent one";
+  }
+  return action.startsWith("place_")
+    ? "look for the order"
+    : "check whether the order already shows the change";
+}
+
+/**
+ * The refusal for a token with no live entry, worded from what the store knows.
+ *
+ * Only a "used" token, or one the store has no record of, can stand for a
+ * submit that already went out, for example a repeat after the caller lost the
+ * response. Those two say to read live orders before any new dry-run, because a
+ * new token and submit would send the request a second time. Expired, refused
+ * and omitted tokens say that nothing was sent with them, which is true.
+ */
+function noLiveTokenRefusal(presented: unknown, action: string) {
+  const redo =
+    `Call ${dryRunToolFor(action)} with the exact args you intend to submit, ` +
+    "and pass the confirmation_token it returns. A token is single-use and lives 60 seconds.";
+  const prefix = "No usable confirmation token for this call: ";
+  if (presented === undefined || presented === null || presented === "") {
+    return toolError({
+      code: "dry_run_required",
+      message: `${prefix}none was passed.`,
+      retryable: false,
+      hint: redo,
+    });
+  }
+  const record =
+    typeof presented === "string" ? retired.get(presented) : undefined;
+  if (record?.reason === "used") {
+    return toolError({
+      code: "dry_run_required",
+      message:
+        `${prefix}an earlier tastytrade_${record.action} call already used this one. ` +
+        "That call passed the token check, so unless it returned an error saying " +
+        `nothing was sent, ${mayHaveDone(record.action)}. Do not dry-run again yet.`,
+      retryable: false,
+      hint:
+        `First read ${liveReadFor(record.action)} for this account and ` +
+        `${lookFor(record.action)}. A read taken straight after the submit can miss ` +
+        "an order the broker is still accepting, so read again a little later " +
+        "before you decide the earlier call did nothing. Only if it did nothing, " +
+        `call ${dryRunToolFor(action)} with the exact args you intend to submit ` +
+        "and pass the new confirmation_token it returns. The token is not an " +
+        "idempotency key: tastytrade does not deduplicate orders, so a new dry-run " +
+        "and submit sends the request a second time.",
+    });
+  }
+  if (record?.reason === "refused") {
+    return toolError({
+      code: "dry_run_required",
+      message:
+        `${prefix}an earlier tastytrade_${record.action} call presented this one ` +
+        "and was refused before anything was sent, so nothing was submitted with it.",
+      retryable: false,
+      hint: redo,
+    });
+  }
+  if (record?.reason === "expired") {
+    return toolError({
+      code: "dry_run_required",
+      message: `${prefix}this one expired before it was used, so nothing was submitted with it.`,
+      retryable: false,
+      hint: redo,
+    });
+  }
+  return toolError({
+    code: "dry_run_required",
+    message:
+      `${prefix}this server has no record of it. Either it never issued this ` +
+      "token, or it has forgotten it: used and expired tokens are remembered in " +
+      "memory for a limited time and forgotten when the server restarts.",
+    retryable: false,
+    hint:
+      `If you already submitted with this token, ${mayHaveDone(action)}: read ` +
+      `${liveReadFor(action)} for this account first and ${lookFor(action)}, and ` +
+      `dry-run again only if the earlier call did nothing. Otherwise: ${redo}`,
+  });
+}
+
 /**
  * Consume a token. Throws a ToolError when no usable token backs this call
  * (missing, already spent, expired, or issued for a different action), or when
@@ -277,24 +424,18 @@ export function consumeToken(
   // `confirmation_expired`, while the same entry, once some unrelated tool's
   // `issueToken` has swept it, is refused as `dry_run_required` — a code that
   // turns on other tools' traffic. `dry_run_required` wins because it is the only
-  // one the swept case can produce: once the entry is gone, an expired token is
-  // indistinguishable from a fabricated one. The TTL moves into the hint so no
-  // diagnostic is lost. `confirmation_expired` keeps the one case where a live
-  // token exists but does not cover this request — the args-binding refusal below.
+  // one the swept case can produce once the entry is gone. The TTL moves into the
+  // hint so no diagnostic is lost. `confirmation_expired` keeps the one case where
+  // a live token exists but does not cover this request — the args-binding
+  // refusal below. Every sweep records the token as expired, so the message is
+  // the same whichever sweep reached it.
   sweep(nowMono, nowWall);
 
   const entry = tokens.get(token);
-  if (!entry) {
-    throw toolError({
-      code: "dry_run_required",
-      message:
-        "No usable confirmation token for this call: it was never issued, has already been used, or has expired. Run the corresponding dry-run tool first.",
-      retryable: false,
-      hint: `Call ${dryRunToolFor(action)} with the exact args you intend to submit, and pass the confirmation_token it returns. A token is single-use and lives 60 seconds.`,
-    });
-  }
+  if (!entry) throw noLiveTokenRefusal(token, action);
   if (entry.action !== action) {
     tokens.delete(token);
+    retire(token, "refused", action, nowMono);
     // Deliberately NOT `validation`. A wrong-action token is not a malformed
     // argument, and `validation` is what an agent also gets for a bad leg
     // action, a bad quantity and a dozen schema failures — all of which it
@@ -314,6 +455,7 @@ export function consumeToken(
   }
   if (entry.argsHash !== sha256(canonicalize(args))) {
     tokens.delete(token);
+    retire(token, "refused", action, nowMono);
     throw toolError({
       code: "confirmation_expired",
       message:
@@ -324,6 +466,7 @@ export function consumeToken(
   }
   if (entry.targetHash !== targetHashOf(submit)) {
     tokens.delete(token);
+    retire(token, "refused", action, nowMono);
     throw toolError({
       code: "confirmation_expired",
       message:
@@ -334,12 +477,19 @@ export function consumeToken(
     });
   }
   tokens.delete(token);
+  retire(token, "used", action, nowMono);
   return entry;
 }
 
 /** For tests / introspection. Not for production use paths. */
 export function _resetTokensForTest(): void {
   tokens.clear();
+  retired.clear();
+}
+
+/** Retired-token count, for tests only: the record must stay bounded. */
+export function _retiredCountForTest(): number {
+  return retired.size;
 }
 
 /**

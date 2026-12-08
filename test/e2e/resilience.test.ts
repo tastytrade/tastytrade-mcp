@@ -48,6 +48,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { createHarness, callOk, callError } from "./harness.js";
 import type { Harness, Route, RouteReply } from "./harness.js";
 import { TastytradeMCPServer } from "../../src/mcp-server/index.js";
+import { TOOL_METADATA } from "../../src/mcp-server/tool-metadata.js";
 import {
   TastytradeClient,
   isMutatingRequest,
@@ -2690,6 +2691,7 @@ describe("the two unknown-outcome wordings are assigned from the real endpoint s
       const advice = `${err.message} ${err.hint ?? ""}`;
       expect(advice).not.toMatch(/live orders/i);
       expect(advice).not.toMatch(/confirmation token/i);
+      expect(advice).not.toMatch(/external_identifier/);
     },
   );
 
@@ -2702,9 +2704,94 @@ describe("the two unknown-outcome wordings are assigned from the real endpoint s
     const advice = `${err.message} ${err.hint ?? ""}`;
     expect(advice).toMatch(/live orders/i);
     expect(advice).toMatch(/positions/i);
+    // The identifier a caller may have sent is the way to find the order again.
+    expect(err.hint ?? "").toMatch(/external_identifier/);
     // The sentence that must never appear on a path that DOES route an order.
     expect(advice).not.toMatch(/routes no order/i);
   });
+
+  it.each([
+    "/accounts/X/orders",
+    "/accounts/X/orders/X",
+    "/accounts/X/complex-orders/X",
+  ])(
+    "%s names the identifier only as one sent with place_order",
+    (endpoint) => {
+      // Only tastytrade_place_order sends an identifier, so the advice must not
+      // send an agent looking for one on an order no route could have tagged.
+      const SENTENCE =
+        "If you sent an external_identifier with tastytrade_place_order, look for an order carrying it.";
+      const err = inDoubtEnvelope("POST", endpoint);
+      expect(err.message).toContain(SENTENCE);
+      expect(err.hint ?? "").toContain(SENTENCE);
+    },
+  );
+
+  it.each([
+    "/accounts/X/orders",
+    "/accounts/X/orders/X",
+    "/accounts/X/complex-orders/X",
+  ])("%s names only tools that exist and are not deprecated", (endpoint) => {
+    // The wider-window read is tastytrade_search_orders. tastytrade_get_orders
+    // is its deprecated alias and says not to select it for new calls.
+    const err = inDoubtEnvelope("POST", endpoint);
+    const advice = `${err.message} ${err.hint ?? ""}`;
+    expect(err.message).toContain(
+      "tastytrade_search_orders for a wider window",
+    );
+    const named = [...new Set(advice.match(/\btastytrade_[a-z_]+/g) ?? [])];
+    expect(named.length).toBeGreaterThanOrEqual(3);
+    const unknownOrDeprecated = named.filter((tool) => {
+      const description = TOOL_METADATA[tool]?.description;
+      return description === undefined || /DEPRECATED/.test(description);
+    });
+    expect(unknownOrDeprecated).toEqual([]);
+  });
+
+  it.each([
+    "/accounts/X/orders",
+    "/accounts/X/orders/X",
+    "/accounts/X/complex-orders/X",
+  ])(
+    "%s counts an order as absent only after a later read of every page",
+    (endpoint) => {
+      // An order missing from one read is not proof that it was never accepted:
+      // the read may be one page of several, or come before the broker finished
+      // accepting it. tastytrade_get_live_orders reads every page itself, but
+      // tastytrade_search_orders, which the advice also names, returns one page.
+      const hint = inDoubtEnvelope("POST", endpoint).hint ?? "";
+      const sentences = hint.split(/(?<=\.)\s+/);
+
+      const condition = sentences.filter((s) => /absent only when/.test(s));
+      expect(condition).toHaveLength(1);
+      expect(condition[0]).toMatch(/a read taken later, not immediately/);
+      expect(condition[0]).toMatch(/covers every page of results/);
+
+      // Every sentence that lets the order be treated as never accepted, or
+      // placed again, depends on that read.
+      const verdicts = sentences.filter((s) =>
+        /never accepted|placed again/.test(s),
+      );
+      expect(verdicts.length).toBeGreaterThan(0);
+      for (const verdict of verdicts) expect(verdict).toMatch(/such a read/);
+      expect(sentences.indexOf(condition[0])).toBeLessThan(
+        sentences.indexOf(verdicts[0]),
+      );
+
+      // The token used was consumed, so placing again starts over with a new
+      // dry-run and a new token, never a reused one.
+      expect(hint).toContain(
+        "it may be placed again from scratch, which needs a fresh dry-run and a new confirmation token",
+      );
+      expect(hint).not.toMatch(/same (confirmation )?token/i);
+
+      // A resubmission after a confirmed absence keeps the same identifier, so a
+      // late first order and its replacement can still be matched up.
+      expect(hint).toMatch(
+        /If you sent an external_identifier, reuse the same one when you place it again/,
+      );
+    },
+  );
 
   it.each(Object.keys(CREATES_NOTHING))(
     "%s raises no doubt to advise about",
