@@ -6,7 +6,7 @@
 so a green local run and a green CI run are the same run. It fails fast, in
 order:
 
-1. `npm ci` — reproducible install from the lockfile
+1. `npm ci --ignore-scripts` — reproducible install from the lockfile
 2. `prettier --check`
 3. `eslint` — zero errors
 4. `tsc --noEmit`

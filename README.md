@@ -46,7 +46,7 @@ receives when it connects, and an `environment` member on every order result.
 ```bash
 git clone https://github.com/tastytrade/tastytrade-mcp.git
 cd tastytrade-mcp
-npm ci
+npm ci --ignore-scripts
 npm run build
 ```
 

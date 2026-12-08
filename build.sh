@@ -6,7 +6,7 @@
 # before code is committed or a PR is opened. The CI pipeline runs this exact
 # script; run it locally before pushing.
 #
-#   1. install     reproducible deps from the lockfile (npm ci)
+#   1. install     reproducible deps from the lockfile (npm ci --ignore-scripts)
 #   2. format      Prettier — no unformatted files
 #   3. lint        ESLint — zero errors
 #   4. typecheck   tsc --noEmit — zero type errors
@@ -47,11 +47,11 @@ command -v node >/dev/null 2>&1 || {
 printf "%sToolchain%s  node %s · npm %s\n" "$bold" "$reset" "$(node -v)" "$(npm -v)"
 
 # ---- 1. install ----------------------------------------------------------
-stage "Install dependencies (npm ci)"
+stage "Install dependencies (npm ci --ignore-scripts)"
 if [ "${SKIP_INSTALL:-}" = "1" ]; then
   ok "skipped (SKIP_INSTALL=1) — reusing existing node_modules"
 else
-  npm ci || fail "dependency install failed (lockfile out of sync?)"
+  npm ci --ignore-scripts || fail "dependency install failed (lockfile out of sync?)"
   ok "dependencies installed from lockfile"
 fi
 
