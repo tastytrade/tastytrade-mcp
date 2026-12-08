@@ -77,7 +77,11 @@ import {
   type BoundedDeepOptions,
   type BoundedTally,
 } from "../safety/bounded-text.js";
-import { consumeToken, issueToken } from "../safety/confirmation.js";
+import {
+  consumeToken,
+  issueToken,
+  markTokenUnsent,
+} from "../safety/confirmation.js";
 import { PACKAGE_VERSION } from "../version.js";
 import {
   resolveMaxResultBytes,
@@ -318,6 +322,111 @@ export function forbiddenArgumentKey(root: unknown): string | undefined {
     }
   }
   return undefined;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function hasOwnKey(o: object, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(o, key);
+}
+
+/**
+ * The names in a tool schema's `required` list that the arguments leave out or
+ * set to null, in schema order. The SDK does not enforce `inputSchema`, so the
+ * dispatcher does.
+ *
+ * `confirmation_token` is never listed: a submit without one is refused by
+ * `consumeToken`, whose refusal says no token was passed.
+ */
+export function missingRequiredArguments(
+  schema: unknown,
+  args: unknown,
+): string[] {
+  const required = isPlainObject(schema) ? schema.required : undefined;
+  if (!Array.isArray(required)) return [];
+  const given = isPlainObject(args) ? args : {};
+  return required.filter(
+    (key): key is string =>
+      typeof key === "string" &&
+      key !== "confirmation_token" &&
+      (!hasOwnKey(given, key) ||
+        given[key] === undefined ||
+        given[key] === null),
+  );
+}
+
+/**
+ * The order tools that refuse an argument their schema does not declare: every
+ * tool under the three order headings of TOOL_ANNOTATIONS. Each of them reads
+ * only declared keys, so an undeclared one would otherwise be dropped, and a
+ * dropped filter or field changes what the call does.
+ */
+export const STRICT_ARGUMENT_TOOLS: ReadonlySet<string> = new Set([
+  "tastytrade_search_orders",
+  "tastytrade_get_orders",
+  "tastytrade_get_live_orders",
+  "tastytrade_place_order",
+  "tastytrade_dry_run_order",
+  "tastytrade_get_order",
+  "tastytrade_cancel_order",
+  "tastytrade_edit_order",
+  "tastytrade_replace_order",
+  "tastytrade_dry_run_replace_order",
+  "tastytrade_dry_run_edit_order",
+  "tastytrade_search_customer_orders",
+  "tastytrade_get_customer_live_orders",
+  "tastytrade_get_complex_orders",
+  "tastytrade_get_live_complex_orders",
+  "tastytrade_get_complex_order",
+  "tastytrade_dry_run_complex_order",
+  "tastytrade_place_complex_order",
+  "tastytrade_cancel_complex_order",
+  "tastytrade_dry_run_edit_complex_order",
+  "tastytrade_edit_complex_order",
+]);
+
+type UndeclaredArgument = { path: string; allowed: string[] };
+
+/**
+ * The first argument key a closed schema (`properties` and
+ * `additionalProperties: false`) does not declare, with its path and the names
+ * that level declares. The walk goes into declared object properties with
+ * `properties`, and into the plain-object elements of declared arrays whose
+ * `items` have `properties`. Types are not checked.
+ */
+export function undeclaredArgument(
+  schema: unknown,
+  args: unknown,
+): UndeclaredArgument | undefined {
+  const visit = (
+    s: unknown,
+    value: unknown,
+    path: Array<string | number>,
+  ): UndeclaredArgument | undefined => {
+    if (!isPlainObject(s) || !isPlainObject(s.properties)) return undefined;
+    if (!isPlainObject(value)) return undefined;
+    const declared = s.properties;
+    const extra = Object.keys(value).find((k) => !hasOwnKey(declared, k));
+    if (s.additionalProperties === false && extra !== undefined) {
+      const allowed = Object.keys(declared);
+      return { path: renderArgumentPath([...path, extra]), allowed };
+    }
+    for (const [key, child] of Object.entries(declared)) {
+      const v = hasOwnKey(value, key) ? value[key] : undefined;
+      const items = isPlainObject(child) ? child.items : undefined;
+      const found = Array.isArray(v)
+        ? v.reduce<UndeclaredArgument | undefined>(
+            (hit, item, i) => hit ?? visit(items, item, [...path, key, i]),
+            undefined,
+          )
+        : visit(child, v, [...path, key]);
+      if (found !== undefined) return found;
+    }
+    return undefined;
+  };
+  return visit(schema, args, []);
 }
 
 /**
@@ -1364,8 +1473,13 @@ const TOKEN_SPENT_FATE: Readonly<Record<string, string>> = {
  *
  * Returned through `sanitizedErrorResult`, never rethrown, because redaction is
  * deliberately not idempotent.
+ *
+ * `token` is the one this call spent. When the failure's code proves nothing was
+ * submitted, the token is recorded as refused, so presenting it again says so.
+ * A failure whose outcome is unknown leaves it recorded as used.
  */
 async function sendAfterTokenSpent<T>(
+  token: unknown,
   send: () => Promise<T>,
 ): Promise<SentAfterToken<T>> {
   try {
@@ -1374,6 +1488,7 @@ async function sendAfterTokenSpent<T>(
     const err = adaptError(e);
     if (err.retryable !== true) throw e;
     const fate = TOKEN_SPENT_FATE[err.code];
+    if (fate !== undefined) markTokenUnsent(token);
     // Only promise a wait on a figure the envelope actually carries. Naming
     // `retry_after_ms` on an error that has none sends the agent looking for a
     // field that is not there, which is the same class of untruth as the
@@ -3545,6 +3660,12 @@ export class TastytradeMCPServer {
    * (see `assertCallerStillWaiting`) and is refused rather than sent.
    */
   private shuttingDown = false;
+  /**
+   * Each tool's input schema as tools/list advertises it, for the argument
+   * checks in `runToolCall` and `handleToolCall`. Built once, from every tool,
+   * whatever the posture.
+   */
+  private readonly inputSchemas: ReadonlyMap<string, unknown>;
 
   /**
    * @param config      Explicit configuration. Omit to read the environment.
@@ -3634,6 +3755,12 @@ export class TastytradeMCPServer {
           `All write and destructive tools are withheld and refused.`,
       );
     }
+
+    this.inputSchemas = new Map(
+      this.allTools()
+        .map(decorateTool)
+        .map((t) => [t.name, t.inputSchema]),
+    );
 
     this.setupHandlers();
   }
@@ -4047,7 +4174,7 @@ export class TastytradeMCPServer {
    *   annotation lookup → read-only gate → rate limit → argument-shape guard →
    *   account-scope gate → handleToolCall → structured-error adaptation.
    *
-   * The shape guard includes the forbidden-key check.
+   * The shape guard includes the forbidden-key and required-argument checks.
    *
    * Admission comes before all of it. Once shutdown has begun a call is refused
    * here, before any lookup, charge or account check, so a refused call costs
@@ -4159,6 +4286,20 @@ export class TastytradeMCPServer {
             `so the call is refused before any work is done.`,
           retryable: false,
           hint: "Remove that key and send only the fields this tool's inputSchema declares.",
+        });
+      }
+      // Before the account gate, which lets a call naming no account through.
+      const missing = missingRequiredArguments(
+        this.inputSchemas.get(name),
+        args,
+      );
+      if (missing.length > 0) {
+        const list = missing.map((key) => `\`${key}\``).join(", ");
+        throw toolError({
+          code: "validation",
+          message: `Arguments for "${name}" are missing ${list}, which this tool requires, so nothing was sent.`,
+          retryable: false,
+          hint: "Send every argument tools/list marks required for this tool.",
         });
       }
       // The fifth step. Above the whole switch rather than in the 32 arms that
@@ -5300,6 +5441,27 @@ export class TastytradeMCPServer {
   }
 
   /**
+   * What a submit runs between spending its token and sending: its own checks,
+   * then `assertCallerStillWaiting`. Anything thrown here means the request was
+   * not sent, so the token is recorded as refused before the error goes on.
+   */
+  private async checkBeforeSend<T>(
+    token: unknown,
+    signal: AbortSignal | undefined,
+    what: string,
+    checks: () => Promise<T>,
+  ): Promise<T> {
+    try {
+      const outcome = await checks();
+      assertCallerStillWaiting(signal, this.shuttingDown, what);
+      return outcome;
+    } catch (e) {
+      markTokenUnsent(token);
+      throw e;
+    }
+  }
+
+  /**
    * Handle tool call requests. Errors thrown here propagate to the
    * dispatcher in setupHandlers, which adapts them to structured ToolError
    * results. Don't swallow exceptions in here.
@@ -5323,6 +5485,18 @@ export class TastytradeMCPServer {
     if (misspelledIdentifier) return misspelledIdentifier;
     const unsentIdentifier = unsentExternalIdentifierRefusal(name, args);
     if (unsentIdentifier) return unsentIdentifier;
+    // After the two refusals above, so their more specific messages win.
+    const undeclared = STRICT_ARGUMENT_TOOLS.has(name)
+      ? undeclaredArgument(this.inputSchemas.get(name), args)
+      : undefined;
+    if (undeclared) {
+      return errorResult({
+        code: "validation",
+        message: `${name} has no parameter ${undeclared.path}, so the call is refused rather than the key ignored. Nothing was sent.`,
+        retryable: false,
+        hint: `Remove ${undeclared.path} and call again. Parameters at that level: ${undeclared.allowed.join(", ")}.`,
+      });
+    }
     switch (name) {
       // Account Information
       case "tastytrade_get_accounts":
@@ -5600,14 +5774,19 @@ export class TastytradeMCPServer {
             accountNumber: args.account_number,
           }).submit,
         );
-        const sanity = await runSanityChecks(
-          this.client,
-          args.account_number,
-          orderBody,
-          tokenEntry.dryRunResult as any,
+        const sanity = await this.checkBeforeSend(
+          args.confirmation_token,
+          signal,
+          "the order",
+          () =>
+            runSanityChecks(
+              this.client,
+              args.account_number,
+              orderBody,
+              tokenEntry.dryRunResult as any,
+            ),
         );
-        assertCallerStillWaiting(signal, this.shuttingDown, "the order");
-        const sent = await sendAfterTokenSpent(() =>
+        const sent = await sendAfterTokenSpent(args.confirmation_token, () =>
           this.client.placeOrder(args.account_number, orderBody),
         );
         if (!sent.sent) return sent.refusal;
@@ -5802,13 +5981,18 @@ export class TastytradeMCPServer {
         // the token was minted and, until this call existed, was returned by
         // consumeToken and thrown away, so MAX_ORDER_NOTIONAL_USD — the one
         // guard the broker does not also enforce — did not apply to an edit.
-        const sanity = await runStoredDryRunChecks(
-          this.client,
-          args.account_number,
-          tokenEntry.dryRunResult,
+        const sanity = await this.checkBeforeSend(
+          args.confirmation_token,
+          signal,
+          "the order edit",
+          () =>
+            runStoredDryRunChecks(
+              this.client,
+              args.account_number,
+              tokenEntry.dryRunResult,
+            ),
         );
-        assertCallerStillWaiting(signal, this.shuttingDown, "the order edit");
-        const sent = await sendAfterTokenSpent(() =>
+        const sent = await sendAfterTokenSpent(args.confirmation_token, () =>
           this.client.editOrder(
             args.account_number,
             args.order_id,
@@ -5858,17 +6042,18 @@ export class TastytradeMCPServer {
         // `order_type` is settable here, so without them a resting limit order
         // could be turned into a MARKET order through a route that applied no
         // local ceiling at all.
-        const sanity = await runStoredDryRunChecks(
-          this.client,
-          args.account_number,
-          tokenEntry.dryRunResult,
-        );
-        assertCallerStillWaiting(
+        const sanity = await this.checkBeforeSend(
+          args.confirmation_token,
           signal,
-          this.shuttingDown,
           "the order replacement",
+          () =>
+            runStoredDryRunChecks(
+              this.client,
+              args.account_number,
+              tokenEntry.dryRunResult,
+            ),
         );
-        const sent = await sendAfterTokenSpent(() =>
+        const sent = await sendAfterTokenSpent(args.confirmation_token, () =>
           this.client.replaceOrder(args.account_number, args.order_id, body),
         );
         if (!sent.sent) return sent.refusal;
@@ -5988,18 +6173,19 @@ export class TastytradeMCPServer {
             accountNumber: args.account_number,
           }).submit,
         );
-        const sanity = await runSanityChecks(
-          this.client,
-          args.account_number,
-          body as OutboundOrderBody,
-          tokenEntry.dryRunResult as any,
-        );
-        assertCallerStillWaiting(
+        const sanity = await this.checkBeforeSend(
+          args.confirmation_token,
           signal,
-          this.shuttingDown,
           "the complex order",
+          () =>
+            runSanityChecks(
+              this.client,
+              args.account_number,
+              body as OutboundOrderBody,
+              tokenEntry.dryRunResult as any,
+            ),
         );
-        const sent = await sendAfterTokenSpent(() =>
+        const sent = await sendAfterTokenSpent(args.confirmation_token, () =>
           this.client.placeComplexOrder(args.account_number, body),
         );
         if (!sent.sent) return sent.refusal;
@@ -6083,17 +6269,18 @@ export class TastytradeMCPServer {
         );
         // The third gated route that consumed its token and then submitted
         // with nothing checked. Same offline half as its two siblings.
-        const sanity = await runStoredDryRunChecks(
-          this.client,
-          args.account_number,
-          tokenEntry.dryRunResult,
-        );
-        assertCallerStillWaiting(
+        const sanity = await this.checkBeforeSend(
+          args.confirmation_token,
           signal,
-          this.shuttingDown,
           "the complex-order edit",
+          () =>
+            runStoredDryRunChecks(
+              this.client,
+              args.account_number,
+              tokenEntry.dryRunResult,
+            ),
         );
-        const sent = await sendAfterTokenSpent(() =>
+        const sent = await sendAfterTokenSpent(args.confirmation_token, () =>
           this.client.editComplexOrder(
             args.account_number,
             args.complex_order_id,

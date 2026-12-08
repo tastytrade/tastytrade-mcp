@@ -392,6 +392,10 @@ The reason this project exists. In order of how much they protect you:
    which cannot be narrowed, that the limit must be raised). Write and
    destructive results are never limited, because the change has already
    happened by then.
+6. **Argument checks.** Arguments are checked before anything is sent: a call
+   missing a required argument is refused, and the order tools refuse any
+   argument they do not declare, so a misspelled filter or field is an error
+   rather than silently dropped.
 
 On SIGTERM or SIGINT the server starts no new tool call (it answers
 `request_cancelled` and sends nothing), refuses a submit that has not yet gone

@@ -1551,32 +1551,34 @@ describe("canonicalization: logically identical args are still accepted", () => 
     expect(liveWrites(h)).toHaveLength(1);
   });
 
-  it("drops an unknown top-level arg rather than letting it break or ride along", async () => {
+  it.each([
+    [
+      "quantity",
+      {
+        quantity: 9999,
+        "order-type": "Market",
+        not_a_real_field: { anything: true },
+      },
+    ],
+    [
+      "legs[0].price",
+      { legs: [{ ...leg(), price: "0.01", "remaining-quantity": 500 }] },
+    ],
+  ])("refuses an unknown %s before the token check", async (path, extra) => {
     const h = await boot(orderRoutes());
     const token = await issuedToken(h, "tastytrade_dry_run_order", orderArgs());
 
-    await callOk(h, "tastytrade_place_order", {
+    const err = await callError(h, "tastytrade_place_order", {
       ...orderArgs(),
       confirmation_token: token,
-      quantity: 9999,
-      "order-type": "Market",
-      not_a_real_field: { anything: true },
+      ...extra,
     });
+    expect(err.message).toContain(`has no parameter ${path},`);
+    expect(liveWrites(h)).toHaveLength(0);
 
-    // Unknown args are neither hashed nor forwarded: the seam whitelists
-    // fields, so there is nothing to smuggle past the binding.
-    expect(liveWrites(h)).toHaveLength(1);
-    expect(liveWrites(h)[0].body).toEqual(EXPECTED_ORDER_BODY);
-  });
-
-  it("drops an unknown field inside a leg rather than forwarding it", async () => {
-    const h = await boot(orderRoutes());
-    const token = await issuedToken(h, "tastytrade_dry_run_order", orderArgs());
-
+    // Nothing was spent, and the clean call carries none of it.
     await callOk(h, "tastytrade_place_order", {
-      ...orderArgs({
-        legs: [{ ...leg(), price: "0.01", "remaining-quantity": 500 }],
-      }),
+      ...orderArgs(),
       confirmation_token: token,
     });
     expect(liveWrites(h)).toHaveLength(1);

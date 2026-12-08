@@ -130,9 +130,16 @@ describe("a call naming an account the credential does not hold", () => {
       for (const tool of naming) {
         _resetRateLimitsForTest();
         const before = h.requests.length;
+        // Every required argument present, so the call reaches the account gate.
+        const schema = tool.inputSchema as any;
+        const args: Record<string, unknown> = { account_number: UNHELD };
+        for (const key of schema.required ?? []) {
+          const prop = schema.properties?.[key] ?? {};
+          args[key] ??= prop.enum?.[0] ?? (prop.type === "array" ? [] : "1");
+        }
         const res = (await h.client.callTool({
           name: tool.name,
-          arguments: { account_number: UNHELD, order_id: "1", symbol: "AAPL" },
+          arguments: args,
         })) as { isError?: boolean; content?: Array<{ text?: string }> };
         const text = res.content?.[0]?.text ?? "";
         expect([tool.name, res.isError]).toEqual([tool.name, true]);
@@ -298,37 +305,32 @@ describe("customer_id is pinned to the authenticated customer", () => {
     }
   });
 
-  it("never lets a caller-supplied customer_id reach the wire", async () => {
-    const h = await harness();
-    try {
-      await h.client.callTool({
-        name: "tastytrade_search_customer_orders",
-        arguments: { customer_id: "99999" },
-      });
-      expect(h.requests.some((r) => r.url.includes("99999"))).toBe(false);
-      expect(h.requests.some((r) => r.url === "/customers/me/orders")).toBe(
-        true,
-      );
-    } finally {
-      await h.close();
-    }
-  });
-
-  it("pins the live-orders route the same way", async () => {
-    const h = await harness();
-    try {
-      await h.client.callTool({
-        name: "tastytrade_get_customer_live_orders",
-        arguments: { customer_id: "99999" },
-      });
-      expect(h.requests.some((r) => r.url.includes("99999"))).toBe(false);
-      expect(
-        h.requests.some((r) => r.url === "/customers/me/orders/live"),
-      ).toBe(true);
-    } finally {
-      await h.close();
-    }
-  });
+  it.each([
+    ["tastytrade_search_customer_orders", "/customers/me/orders"],
+    ["tastytrade_get_customer_live_orders", "/customers/me/orders/live"],
+  ])(
+    "%s refuses a caller-supplied customer_id and reads %s",
+    async (name, path) => {
+      const h = await harness();
+      try {
+        const res = (await h.client.callTool({
+          name,
+          arguments: { account_numbers: [HELD], customer_id: "99999" },
+        })) as { content?: Array<{ text?: string }> };
+        expect(res.content?.[0]?.text).toContain(
+          "has no parameter customer_id",
+        );
+        expect(h.requests).toEqual([]);
+        await h.client.callTool({
+          name,
+          arguments: { account_numbers: [HELD] },
+        });
+        expect(h.requests.map((r) => r.url)).toEqual([path]);
+      } finally {
+        await h.close();
+      }
+    },
+  );
 });
 
 describe("the shared order-search mapper allow-lists only what it declares", () => {
@@ -356,18 +358,17 @@ describe("the shared order-search mapper allow-lists only what it declares", () 
     expect(Object.keys(withAccounts)).toEqual(translated);
   });
 
-  it("emits no account-numbers[] filter from the single-account search tool", async () => {
+  it("refuses an account-numbers filter on the single-account search tool", async () => {
     const h = await harness();
     try {
-      await h.client.callTool({
+      const res = (await h.client.callTool({
         name: "tastytrade_search_orders",
         arguments: { account_number: HELD, account_numbers: [HELD] },
-      });
-      const search = h.requests.filter(
-        (r) => r.url === `/accounts/${HELD}/orders`,
+      })) as { content?: Array<{ text?: string }> };
+      expect(res.content?.[0]?.text).toContain(
+        "has no parameter account_numbers",
       );
-      expect(search).toHaveLength(1);
-      expect(Object.keys(search[0].params)).not.toContain("account-numbers[]");
+      expect(h.requests).toEqual([]);
     } finally {
       await h.close();
     }

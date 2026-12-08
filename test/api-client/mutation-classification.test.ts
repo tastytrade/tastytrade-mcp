@@ -265,9 +265,8 @@ describe("what the agent is told about a renamed segment", () => {
     expect(http.last().url).toBe(`/accounts/${ACCOUNT}/orders/dry-run`);
     expect(err.message).toMatch(UNKNOWN);
     expect(err.retryable).toBe(false);
-    expect(`${err.message} ${err.hint ?? ""}`).toMatch(
-      /tastytrade_get_live_orders/,
-    );
+    // A cancel's advice: read the order back by its id.
+    expect(err.hint ?? "").toMatch(/tastytrade_get_order\b/);
   });
 
   it("does not tell the agent a renamed DELETE changed nothing", async () => {

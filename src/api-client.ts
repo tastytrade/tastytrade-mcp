@@ -278,6 +278,27 @@ const WRITE_RECONCILE_HINT_OTHER =
   "made again; if it is present, the request landed — do not send it again.";
 
 /**
+ * The wording for a cancel (a DELETE on an order path). A cancel uses no token
+ * and opens nothing, so the order advice above is wrong for it: an order that is
+ * still working means the cancel did not land, and sending it again is safe.
+ */
+const WRITE_OUTCOME_UNKNOWN_CANCEL =
+  WRITE_OUTCOME_UNKNOWN_PREFIX +
+  "Read the order's status before sending the cancel again.";
+
+const WRITE_RECONCILE_HINT_CANCEL =
+  WRITE_RECONCILE_PREFIX +
+  "Read the order by its id with tastytrade_get_order, or " +
+  "tastytrade_get_complex_order for a complex order. If its status is Cancel " +
+  "Requested, Remove Pending or Cancelled, the cancel landed and there is " +
+  "nothing more to do. If it is still working (Received, Routed, In Flight, " +
+  "Live, Contingent or Replace Requested), the cancel did not land and may be " +
+  "sent again: a cancel opens no position and uses no confirmation token, and " +
+  "the API refuses a cancel of an order that is already terminal. If it is " +
+  "Filled, Expired or Rejected there was nothing left to cancel; if it filled, " +
+  "read tastytrade_get_positions.";
+
+/**
  * Whether an unacknowledged request could have created, replaced or cancelled
  * an ORDER, and so whether the advice above may name live orders and positions.
  *
@@ -295,15 +316,28 @@ function isOrderEndpoint(config: { url?: string } | undefined): boolean {
   return /\/(complex-)?orders(\/|$)/.test(path);
 }
 
+/** Whether the failed request was a cancel: a DELETE on an order path. */
+function isCancel(
+  config: { method?: string; url?: string } | undefined,
+): boolean {
+  return config?.method?.toUpperCase() === "DELETE" && isOrderEndpoint(config);
+}
+
 /** The unknown-outcome sentence appropriate to the endpoint that failed. */
-function outcomeUnknown(config: { url?: string } | undefined): string {
+function outcomeUnknown(
+  config: { method?: string; url?: string } | undefined,
+): string {
+  if (isCancel(config)) return WRITE_OUTCOME_UNKNOWN_CANCEL;
   return isOrderEndpoint(config)
     ? WRITE_OUTCOME_UNKNOWN_ORDER
     : WRITE_OUTCOME_UNKNOWN_OTHER;
 }
 
 /** The reconciliation hint appropriate to the endpoint that failed. */
-function reconcileHint(config: { url?: string } | undefined): string {
+function reconcileHint(
+  config: { method?: string; url?: string } | undefined,
+): string {
+  if (isCancel(config)) return WRITE_RECONCILE_HINT_CANCEL;
   return isOrderEndpoint(config)
     ? WRITE_RECONCILE_HINT_ORDER
     : WRITE_RECONCILE_HINT_OTHER;
@@ -1566,9 +1600,11 @@ interface IntendedSegment {
  * Raised BEFORE the request is built, so a half-rendered path is never dispatched.
  *
  * What it still does NOT judge is a value that renders successfully AND names
- * exactly one segment: `undefined` becomes the literal `"undefined"`, because
- * requiredness and shape belong to the tool schema. The change is that "renders
- * successfully" is not the only test.
+ * exactly one segment: `undefined` becomes the literal `"undefined"`. Requiredness
+ * is enforced by the MCP dispatcher, which refuses a tool call missing an argument
+ * its schema requires before any request is built; a direct caller of this client
+ * gets no such check. The change is that "renders successfully" is not the only
+ * test.
  */
 function apiPath(parts: readonly PathPart[]): string {
   const rendered: string[] = [];
