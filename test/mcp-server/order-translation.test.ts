@@ -14,8 +14,10 @@ import { TOOL_METADATA } from "../../src/mcp-server/tool-metadata.js";
  * changing the stamp stays a deliberate two-sided edit: this value is reported
  * to tastytrade and read back off their order flow, and a version bump that
  * silently changed it on both sides at once is exactly what this literal is for.
+ * A release that bumps package.json therefore has to bump this value by hand
+ * too (1.1.0 as of the 1.1.0 release), and the test fails until it does.
  */
-const MCP_ORDER_SOURCE = "tastytrade-mcp/1.0.0";
+const MCP_ORDER_SOURCE = "tastytrade-mcp/1.1.0";
 
 describe("validateLegActions — instrument/action pairing", () => {
   it("returns null for non-array input", () => {

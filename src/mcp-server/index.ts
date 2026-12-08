@@ -1515,8 +1515,18 @@ const TOKEN_SPENT_FATE: Readonly<Record<string, string>> = {
  * `token` is the one this call spent. When the failure's code proves nothing was
  * submitted (a code in TOKEN_SPENT_FATE), the token is recorded as refused, so
  * presenting it again says so. Any other failure leaves it recorded as used,
- * including a retryable one such as a failed token grant: its code does not
- * prove the request never left, and "used" only costs a read of the orders.
+ * because its code does not prove the request never left, and "used" only costs
+ * a read of the orders. A failed token grant takes three routes, because the
+ * order request waits for the grant and so never left in any of them:
+ *   - a 5xx from the token endpoint arrives as a retryable `upstream_error`,
+ *     which is not in TOKEN_SPENT_FATE, so the token stays "used";
+ *   - a 4xx (a 429 included) or a redirect arrives as a non-retryable
+ *     `auth_failed`, which is rethrown before the lookup, so the token
+ *     also stays "used";
+ *   - a grant that never gets a reply (the endpoint cannot be reached, or one
+ *     of this server's own timeout or size bounds ends it) fails as a
+ *     retryable `network`, which is in TOKEN_SPENT_FATE, so the token is
+ *     recorded as refused. That is accurate.
  */
 async function sendAfterTokenSpent<T>(
   token: unknown,
