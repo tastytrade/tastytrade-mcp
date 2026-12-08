@@ -15,9 +15,9 @@ import { TOOL_METADATA } from "../../src/mcp-server/tool-metadata.js";
  * to tastytrade and read back off their order flow, and a version bump that
  * silently changed it on both sides at once is exactly what this literal is for.
  * A release that bumps package.json therefore has to bump this value by hand
- * too (1.1.0 as of the 1.1.0 release), and the test fails until it does.
+ * too (1.1.1 as of the 1.1.1 release), and the test fails until it does.
  */
-const MCP_ORDER_SOURCE = "tastytrade-mcp/1.1.0";
+const MCP_ORDER_SOURCE = "tastytrade-mcp/1.1.1";
 
 describe("validateLegActions — instrument/action pairing", () => {
   it("returns null for non-array input", () => {

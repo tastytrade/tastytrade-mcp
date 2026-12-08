@@ -70,9 +70,9 @@ Please redact credentials, account numbers and order IDs from anything you send.
 
 ## Supported versions
 
-The default branch. There are no tagged releases, no published package and no
-backported fixes: a fix lands on the default branch, and an operator updates by
-pulling and rebuilding.
+The default branch and the latest tagged release. Nothing is published as a
+package and fixes are not backported: a fix lands on the default branch and goes
+out in the next release, and an operator updates by pulling and rebuilding.
 
 ## Hardening for operators
 

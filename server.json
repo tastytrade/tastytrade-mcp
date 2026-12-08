@@ -3,7 +3,7 @@
   "name": "io.github.tastytrade/tastytrade-mcp",
   "title": "tastytrade",
   "description": "Agent access to tastytrade brokerage accounts: quotes, positions, and dry-run-gated order flow.",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "websiteUrl": "https://github.com/tastytrade/tastytrade-mcp#readme",
   "repository": {
     "url": "https://github.com/tastytrade/tastytrade-mcp",
