@@ -10,7 +10,14 @@
  * make the server re-ask.
  */
 
-import { describe, it, expect, beforeEach } from "@jest/globals";
+import {
+  describe,
+  it,
+  expect,
+  beforeEach,
+  afterEach,
+  jest,
+} from "@jest/globals";
 import {
   ACCOUNT_ARGUMENT_FIELDS,
   ACCOUNT_SET_MIN_REFRESH_INTERVAL_MS,
@@ -402,6 +409,19 @@ describe("AccountScope", () => {
 });
 
 describe("what the lookup costs the broker's budget", () => {
+  // Freeze the wall clock the limiter reads, so a pause after an await cannot
+  // refill a global token between the charge and the count. A Date spy, not
+  // fake timers: AccountScope reads performance.now, which fake timers move.
+  beforeEach(() => {
+    jest.spyOn(Date, "now").mockReturnValue(Date.now());
+    _resetRateLimitsForTest();
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+    _resetRateLimitsForTest();
+  });
+
   it("bills one global token, because it is one broker request", async () => {
     const before = remainingGlobal();
     _resetRateLimitsForTest();

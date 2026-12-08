@@ -1,4 +1,11 @@
-import { describe, it, expect, beforeEach, afterEach } from "@jest/globals";
+import {
+  describe,
+  it,
+  expect,
+  beforeEach,
+  afterEach,
+  jest,
+} from "@jest/globals";
 import { createHarness, callOk, callError } from "./harness.js";
 import type { Harness } from "./harness.js";
 import { _resetRateLimitsForTest } from "../../src/safety/rate-limit.js";
@@ -42,6 +49,7 @@ beforeEach(() => {
 afterEach(async () => {
   await h?.close();
   h = undefined;
+  jest.restoreAllMocks();
   _resetRateLimitsForTest();
 });
 
@@ -111,7 +119,12 @@ describe("the watchlist mutators declare what they do", () => {
   });
 
   it("charges them against the same internal cap the order tools share", async () => {
+    // Freeze the wall clock the limiter reads. Otherwise a pause of 50 ms
+    // between the refused cancel and the update refills a token, and the update
+    // goes through on a slow machine.
+    jest.spyOn(Date, "now").mockReturnValue(Date.now());
     h = await watchlistHarness();
+    _resetRateLimitsForTest();
     h.route({
       matcher: /^\/accounts\/.*\/orders\//,
       method: "DELETE",
