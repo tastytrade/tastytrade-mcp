@@ -296,7 +296,7 @@ function expectAmbiguousCancelEnvelope(err: ToolError): void {
   expect(err.message).toMatch(/outcome is UNKNOWN/i);
   expect(err.message).toMatch(/before sending the cancel again/);
   expect(err.hint ?? "").toMatch(/tastytrade_get_order\b/);
-  expect(err.hint ?? "").toMatch(/did not land and may be sent again/);
+  expect(err.hint ?? "").toMatch(/still working, send the cancel again/);
 }
 
 const REPO_ROOT = path.resolve(
@@ -838,7 +838,7 @@ describe("a timeout on a write", () => {
     expect(err.retryable).toBe(false);
     expect(err.message).toMatch(/outcome is UNKNOWN/i);
     expect(err.message).toMatch(
-      /Read the order's status before sending the cancel again/,
+      /Read the order's status, .* before sending the cancel again/,
     );
     expect(err.hint).toMatch(/tastytrade_get_order/);
   });
@@ -1947,8 +1947,9 @@ describe("the token endpoint stalling", () => {
  * that reading suggests is wasted, while the one that works is ruled out.
  *
  * `{"toString": 1, "valueOf": 2}` is the whole exploit: `JSON.parse` keeps it, a JSON
- * Schema `type: "string"` is advisory, and the dispatcher passes
- * `args.account_number` to the client as it arrived.
+ * Schema `type: "string"` is advisory, and the dispatcher passed
+ * `args.account_number` to the client as it arrived. It now refuses a required
+ * string argument sent as an object first; these cases hold either way.
  */
 describe("an argument that cannot be rendered is the caller's fault", () => {
   /** Parsed, not written as a literal — this is a value an agent can send. */

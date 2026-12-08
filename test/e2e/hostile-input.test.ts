@@ -854,19 +854,22 @@ describe("deeply and widely nested arguments", () => {
   });
 
   it("accepts nesting one level under the limit and refuses it one level over", async () => {
-    // A scalar path parameter, not a leg: the guard walks the whole argument
-    // object, so nesting is refused wherever it sits.
+    // Not a leg, and under a key the tool ignores: the guard walks the whole
+    // argument object, so nesting is refused wherever it sits. (A nested value
+    // in a string parameter is now refused for its type, whatever its depth.)
     //
     // The args object is depth 0, so `nest(n)` hung off a property reaches
     // depth n. MAX_ARGUMENT_DEPTH is the first depth refused.
-    const under = await attempt("tastytrade_get_account", {
-      account_number: nest(MAX_ARGUMENT_DEPTH - 1),
+    const under = await attempt("tastytrade_get_accounts", {
+      ignored: nest(MAX_ARGUMENT_DEPTH - 1),
     });
     expect(under.isError).toBe(false);
     expect(h.requests).toHaveLength(1);
 
-    const over = await attempt("tastytrade_get_account", {
-      account_number: nest(MAX_ARGUMENT_DEPTH),
+    // The accounts endpoint allows one call a second, and the charge comes first.
+    _resetRateLimitsForTest();
+    const over = await attempt("tastytrade_get_accounts", {
+      ignored: nest(MAX_ARGUMENT_DEPTH),
     });
     expect(over.isError).toBe(true);
     expect((over.payload as ToolError).code).toBe("validation");
@@ -946,18 +949,18 @@ describe("deeply and widely nested arguments", () => {
     expectNoPrototypePollution();
   });
 
-  it("survives a wide argument on a path parameter, encoding it rather than expanding it", async () => {
+  it("survives a wide argument on a path parameter, refusing it rather than expanding it", async () => {
     const wide: Record<string, unknown> = {};
     for (let i = 0; i < 50_000; i++) wide[`k${i}`] = i;
 
     const res = await attempt("tastytrade_get_account", {
       account_number: wide,
     });
-    expect(res.isError).toBe(false);
-    // Stringified shallowly, so 50,000 keys cost 26 characters of URL.
-    expect(h.lastRequest()!.url).toBe(
-      "/customers/me/accounts/%5Bobject%20Object%5D",
-    );
+    // Refused for its type, so 50,000 keys cost a fixed-size message and no
+    // request; it used to go out as `[object Object]`.
+    expect(res.payload.message).toContain("give `account_number` as an object");
+    expect(res.text.length).toBeLessThan(500);
+    expect(h.requests).toHaveLength(0);
   });
 });
 
@@ -1146,20 +1149,24 @@ describe("hostile characters in a value that becomes part of a URL", () => {
 });
 
 describe("type confusion between the declared schema and what arrives", () => {
-  it("stringifies an array supplied where a scalar path parameter is declared, without injecting a path segment", async () => {
-    await attempt("tastytrade_get_account", {
+  it("refuses an array supplied where a string path parameter is declared, rather than sending it joined by commas", async () => {
+    // Sent, `String([a, b])` was "a,OTHER", and the account gate, which only
+    // reads strings, had checked nothing.
+    const { payload } = await attempt("tastytrade_get_account", {
       account_number: [ACCT, "OTHER"],
     });
-    const url = h.lastRequest()!.url;
-    // `String([a, b])` is "a,OTHER" — the comma is encoded and no extra `/`
-    // appears, so a two-element array cannot become a two-segment path.
-    expect(url).toBe(`/customers/me/accounts/${ACCT}%2COTHER`);
-    expect(url.split("/")).toHaveLength(5);
+    expect(payload.code).toBe("validation");
+    expect(payload.message).toContain("give `account_number` as an array");
+    expect(h.requests).toHaveLength(0);
   });
 
-  it("forwards a number where a string is declared, and a string where a number is declared", async () => {
-    await attempt("tastytrade_get_account", { account_number: 12345 });
-    expect(h.lastRequest()!.url).toBe("/customers/me/accounts/12345");
+  it("refuses a number for an account number, and forwards a string where a number is declared", async () => {
+    // The account gate compares strings, so a number it cannot check is refused.
+    const { payload } = await attempt("tastytrade_get_account", {
+      account_number: 12345,
+    });
+    expect(payload.message).toMatch(/^`account_number` is a number,/);
+    expect(h.requests).toHaveLength(0);
 
     // An undated search gets a start 30 days back from today (UTC); the clock
     // is pinned so that default is a literal.

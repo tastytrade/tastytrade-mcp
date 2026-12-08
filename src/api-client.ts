@@ -280,23 +280,28 @@ const WRITE_RECONCILE_HINT_OTHER =
 /**
  * The wording for a cancel (a DELETE on an order path). A cancel uses no token
  * and opens nothing, so the order advice above is wrong for it: an order that is
- * still working means the cancel did not land, and sending it again is safe.
+ * still working has not taken the cancel, and sending it again is safe. A
+ * complex order has no status of its own, so each of its orders is checked.
  */
 const WRITE_OUTCOME_UNKNOWN_CANCEL =
   WRITE_OUTCOME_UNKNOWN_PREFIX +
-  "Read the order's status before sending the cancel again.";
+  "Read the order's status, or for a complex order the status of each order " +
+  "in it, before sending the cancel again.";
 
 const WRITE_RECONCILE_HINT_CANCEL =
   WRITE_RECONCILE_PREFIX +
-  "Read the order by its id with tastytrade_get_order, or " +
-  "tastytrade_get_complex_order for a complex order. If its status is Cancel " +
-  "Requested, Remove Pending or Cancelled, the cancel landed and there is " +
-  "nothing more to do. If it is still working (Received, Routed, In Flight, " +
-  "Live, Contingent or Replace Requested), the cancel did not land and may be " +
-  "sent again: a cancel opens no position and uses no confirmation token, and " +
-  "the API refuses a cancel of an order that is already terminal. If it is " +
-  "Filled, Expired or Rejected there was nothing left to cancel; if it filled, " +
-  "read tastytrade_get_positions.";
+  "Read the order by its id with tastytrade_get_order. For a complex order, " +
+  "read it with tastytrade_get_complex_order and check each component order's " +
+  "status: the trigger order and every entry in orders. A complex order has " +
+  "no status of its own and its orders can differ, so a Filled trigger order " +
+  "does not mean the rest are done: its bracket orders may still be working. " +
+  "Cancel Requested, Remove Pending or Cancelled means the cancel reached that " +
+  "order. A working status (Received, Routed, In Flight, Live, Contingent or " +
+  "Replace Requested) means it has not reached it yet. A read taken straight " +
+  "after this error can lag, so read again a moment later, and if any order is " +
+  "still working, send the cancel again: a cancel opens no position and uses " +
+  "no confirmation token. Filled, Expired or Rejected means that order had " +
+  "nothing left to cancel; if one filled, read tastytrade_get_positions.";
 
 /**
  * Whether an unacknowledged request could have created, replaced or cancelled
@@ -1600,11 +1605,13 @@ interface IntendedSegment {
  * Raised BEFORE the request is built, so a half-rendered path is never dispatched.
  *
  * What it still does NOT judge is a value that renders successfully AND names
- * exactly one segment: `undefined` becomes the literal `"undefined"`. Requiredness
- * is enforced by the MCP dispatcher, which refuses a tool call missing an argument
- * its schema requires before any request is built; a direct caller of this client
- * gets no such check. The change is that "renders successfully" is not the only
- * test.
+ * exactly one segment: `undefined` becomes the literal `"undefined"`, and an
+ * object becomes `"[object Object]"`. The MCP dispatcher refuses, before any
+ * request is built, a tool call that leaves out a required argument or sends a
+ * required string argument as an object, an array or a boolean, and the account
+ * gate refuses an account number that is not a non-empty string. An optional
+ * argument, and a direct caller of this client, get no such check. The change is
+ * that "renders successfully" is not the only test.
  */
 function apiPath(parts: readonly PathPart[]): string {
   const rendered: string[] = [];

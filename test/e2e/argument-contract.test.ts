@@ -6,14 +6,16 @@
  */
 import { describe, it, expect, beforeEach, afterEach } from "@jest/globals";
 import { createHarness, callOk } from "./harness.js";
-import type { Harness, Route, RouteReply } from "./harness.js";
+import type { Harness, Route } from "./harness.js";
 import {
   STRICT_ARGUMENT_TOOLS,
   TOOL_ANNOTATIONS,
+  mistypedRequiredArguments,
   undeclaredArgument,
 } from "../../src/mcp-server/index.js";
 import { _resetRateLimitsForTest } from "../../src/safety/rate-limit.js";
 import { _resetTokensForTest } from "../../src/safety/confirmation.js";
+import { toolError } from "../../src/safety/errors.js";
 
 const ACCT = "5WX00001";
 const ORDERS = `/accounts/${ACCT}/orders`;
@@ -60,7 +62,7 @@ const SIZE = 100_000;
 
 /** Dry-run and place routes; `submit` answers the live POST. */
 function placeRoutes(
-  o: { frozen?: boolean; onChecks?: () => void; submit?: RouteReply } = {},
+  o: { frozen?: boolean; onChecks?: () => void; submit?: Route["reply"] } = {},
 ): Route[] {
   const bp = {
     "change-in-buying-power": "10.00",
@@ -166,6 +168,172 @@ describe("a call missing a required argument", () => {
       account_numbers: [],
     });
     expect(error?.message ?? "").not.toContain("which this tool requires");
+  });
+});
+
+const UNHELD = "5WX77777";
+/** Account values the account gate cannot compare, and so must refuse. */
+const BAD_ACCOUNT_NUMBER: Array<[string, unknown]> = [
+  ["an array", [UNHELD]],
+  ["an object", {}],
+  ["a number", 0],
+  ["an empty string", ""],
+  ["a nested array", [[UNHELD]]],
+  ["a nested object", { account_number: UNHELD }],
+  ["a boolean", true],
+];
+const BAD_ACCOUNT_NUMBERS: Array<[string, unknown]> = [
+  ["a string", UNHELD],
+  ["an object", {}],
+  ["a number element", [7]],
+  ["an empty string element", [""]],
+  ["a nested array", [[UNHELD]]],
+  ["a null element", [null]],
+];
+
+describe("an account number the account gate cannot check", () => {
+  const CALLS: Array<[string, Record<string, unknown>]> = [
+    ["tastytrade_cancel_order", { order_id: "1" }],
+    ["tastytrade_get_balances", {}],
+    ["tastytrade_search_orders", {}],
+  ];
+  it.each(
+    CALLS.flatMap(([tool, rest]) =>
+      BAD_ACCOUNT_NUMBER.map(([kind, value]) => [tool, kind, rest, value]),
+    ),
+  )("%s refuses %s, before anything is sent", async (tool, _kind, rest, v) => {
+    h = await createHarness();
+    const { error, sent } = await call(tool as string, {
+      account_number: v,
+      ...(rest as object),
+    });
+    expect(error?.code).toBe("validation");
+    expect(error?.message).toContain("`account_number`");
+    expect(sent).toEqual([]);
+  });
+
+  it("is refused by every tool that takes one, in every form, before anything is sent", async () => {
+    h = await createHarness();
+    const tools = (await schemas()).filter(
+      ([, s]) => s.properties?.account_number || s.properties?.account_numbers,
+    );
+    expect(tools.length).toBeGreaterThanOrEqual(34);
+    const wrong: string[] = [];
+    for (const [name, schema] of tools) {
+      const field = schema.properties.account_number
+        ? "account_number"
+        : "account_numbers";
+      const forms =
+        field === "account_number" ? BAD_ACCOUNT_NUMBER : BAD_ACCOUNT_NUMBERS;
+      for (const [kind, value] of forms) {
+        const args = { ...requiredArgs(schema), [field]: value };
+        const { error, sent } = await call(name, args);
+        const ok =
+          error?.code === "validation" &&
+          String(error.message).includes(`\`${field}`);
+        if (!ok || sent.length) {
+          wrong.push(`${name} ${kind}: ${error?.message} ${sent}`);
+        }
+      }
+    }
+    expect(wrong).toEqual([]);
+  });
+
+  // The tool declares no account, so only the gate stands between this value
+  // and a call that goes ahead with it unchecked.
+  it("is refused on a tool that does not declare one", async () => {
+    h = await createHarness();
+    const { error, sent } = await call("tastytrade_get_quote", {
+      symbols: ["AAPL"],
+      account_number: [UNHELD],
+    });
+    expect(error?.message).toMatch(/^`account_number` is an array, not an/);
+    expect(sent).toEqual([]);
+  });
+
+  it("is refused in an account_numbers string, which the schema types as an array", async () => {
+    h = await createHarness();
+    const { error, sent } = await call("tastytrade_search_customer_orders", {
+      account_numbers: UNHELD,
+    });
+    expect(error?.message).toMatch(/^`account_numbers` is a string, not an/);
+    expect(sent).toEqual([]);
+  });
+});
+
+describe("a required string argument sent as something else", () => {
+  it.each([
+    ["tastytrade_cancel_order", "order_id", {}, "an object"],
+    ["tastytrade_cancel_order", "order_id", ["1"], "an array"],
+    ["tastytrade_cancel_order", "order_id", true, "a boolean"],
+    ["tastytrade_get_order", "order_id", { id: "1" }, "an object"],
+    ["tastytrade_cancel_complex_order", "complex_order_id", {}, "an object"],
+    ["tastytrade_get_transaction", "transaction_id", ["1"], "an array"],
+  ])("%s refuses %s %j", async (tool, key, value, kind) => {
+    h = await createHarness();
+    const { error, sent } = await call(tool, {
+      account_number: ACCT,
+      [key]: value,
+    });
+    expect(error).toEqual({
+      code: "validation",
+      message: `Arguments for "${tool}" give \`${key}\` as ${kind}, where this tool takes a string, so nothing was sent.`,
+      retryable: false,
+      hint: 'Send each of these arguments as one string, for example "12345" rather than ["12345"] or {"id": "12345"}.',
+    });
+    expect(sent).toEqual([]);
+  });
+
+  it("names every such argument, in schema order", async () => {
+    h = await createHarness();
+    const { error } = await call("tastytrade_cancel_order", {
+      order_id: [],
+      account_number: {},
+    });
+    expect(error?.message).toContain(
+      "give `account_number` as an object, `order_id` as an array,",
+    );
+  });
+
+  it.each([
+    ["tastytrade_cancel_order", "order_id", `${ORDERS}/1075264`],
+    [
+      "tastytrade_cancel_complex_order",
+      "complex_order_id",
+      `/accounts/${ACCT}/complex-orders/56544`,
+    ],
+  ])("%s accepts a numeric %s, sent as its digits", async (tool, key, path) => {
+    h = await createHarness();
+    const id = Number(path.split("/").pop());
+    const { error, sent } = await call(tool, {
+      account_number: ACCT,
+      [key]: id,
+    });
+    expect(error).toBeUndefined();
+    expect(sent).toEqual([`DELETE ${path}`]);
+  });
+
+  it("leaves arguments the schema does not declare as strings alone", () => {
+    const schema = {
+      properties: {
+        symbols: { type: "array" },
+        quantity: { type: "number" },
+        confirmation_token: { type: "string" },
+        symbol: { type: "string" },
+      },
+      required: ["symbols", "quantity", "confirmation_token", "symbol"],
+    };
+    expect(
+      mistypedRequiredArguments(schema, {
+        symbols: "AAPL",
+        quantity: "1",
+        confirmation_token: {},
+        symbol: null,
+      }),
+    ).toEqual([]);
+    expect(mistypedRequiredArguments(schema, { symbol: ["AAPL"] })).toEqual([
+      { key: "symbol", got: "an array" },
+    ]);
   });
 });
 
@@ -303,15 +471,24 @@ describe("a cancel whose outcome is unknown", () => {
     expect(error?.retryable).toBe(false);
     expect(error?.message).toMatch(/outcome is UNKNOWN/);
     expect(error?.message).toContain(
-      "Read the order's status before sending the cancel again.",
+      "Read the order's status, or for a complex order the status of each order in it, before sending the cancel again.",
     );
     const hint: string = error?.hint ?? "";
     expect(hint).toContain("tastytrade_get_order");
-    expect(hint).toContain("tastytrade_get_complex_order");
     expect(hint).toContain("Cancel Requested");
-    expect(hint).toContain("may be sent again");
+    expect(hint).toContain(
+      "if any order is still working, send the cancel again",
+    );
+    // A complex order has no status of its own: an OTOCO whose trigger filled
+    // can still have working brackets, so each component is checked.
+    expect(hint).toContain(
+      "read it with tastytrade_get_complex_order and check each component order's status",
+    );
+    expect(hint).toContain(
+      "a Filled trigger order does not mean the rest are done",
+    );
     expect(`${error?.message} ${hint}`).not.toMatch(
-      /duplicate the order|placed again from scratch|was consumed/,
+      /duplicate the order|placed again from scratch|was consumed|there was nothing left to cancel/,
     );
   });
 });
@@ -367,6 +544,24 @@ describe("a token presented again after its call was refused before sending", ()
     expect(livePosts()).toHaveLength(1);
     const again = (await place(token)).error;
     expect(again?.code).toBe("dry_run_required");
+    expect(again?.message).toContain("the order may already have been placed");
+  });
+
+  // Retryable, but its code does not say the request never left (a failed
+  // token grant arrives as this), so the token keeps the used wording.
+  it("still says the order may have been placed, after a retryable upstream_error", async () => {
+    const submit = () => {
+      throw toolError({
+        code: "upstream_error",
+        message: "The tastytrade token endpoint failed with HTTP 503.",
+        retryable: true,
+      });
+    };
+    h = await createHarness({ routes: placeRoutes({ submit }) });
+    const token = await dryRunToken();
+    const first = (await place(token)).error;
+    expect(first?.message).toContain("The confirmation token was spent");
+    const again = (await place(token)).error;
     expect(again?.message).toContain("the order may already have been placed");
   });
 });

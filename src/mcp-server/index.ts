@@ -357,6 +357,44 @@ export function missingRequiredArguments(
   );
 }
 
+/** How a value that is not text reads in a refusal. */
+function jsonKind(value: unknown): string {
+  if (Array.isArray(value)) return "an array";
+  return typeof value === "object" ? "an object" : `a ${typeof value}`;
+}
+
+/**
+ * The required arguments a tool schema declares as strings that arrive as an
+ * object, an array or a boolean, in schema order, each with what it arrived as.
+ * Rendered into a path or a filter, such a value becomes `[object Object]`, its
+ * elements joined by commas, or `true`, so it is refused rather than sent.
+ *
+ * A number is accepted: it renders as the digits a string would hold, ids
+ * arrive from the API as numbers, and the complex-order id descriptions say a
+ * number is fine. An account number is held to a string by the account gate.
+ * Absent and null values are left to `missingRequiredArguments`, and
+ * `confirmation_token` to the token check.
+ */
+export function mistypedRequiredArguments(
+  schema: unknown,
+  args: unknown,
+): Array<{ key: string; got: string }> {
+  if (!isPlainObject(schema) || !Array.isArray(schema.required)) return [];
+  const declared = isPlainObject(schema.properties) ? schema.properties : {};
+  const given = isPlainObject(args) ? args : {};
+  const found: Array<{ key: string; got: string }> = [];
+  for (const key of schema.required) {
+    if (typeof key !== "string" || key === "confirmation_token") continue;
+    const property = hasOwnKey(declared, key) ? declared[key] : undefined;
+    if (!isPlainObject(property) || property.type !== "string") continue;
+    const value = hasOwnKey(given, key) ? given[key] : undefined;
+    if (value === undefined || value === null) continue;
+    if (typeof value === "string" || typeof value === "number") continue;
+    found.push({ key, got: jsonKind(value) });
+  }
+  return found;
+}
+
 /**
  * The order tools that refuse an argument their schema does not declare: every
  * tool under the three order headings of TOOL_ANNOTATIONS. Each of them reads
@@ -1475,8 +1513,10 @@ const TOKEN_SPENT_FATE: Readonly<Record<string, string>> = {
  * deliberately not idempotent.
  *
  * `token` is the one this call spent. When the failure's code proves nothing was
- * submitted, the token is recorded as refused, so presenting it again says so.
- * A failure whose outcome is unknown leaves it recorded as used.
+ * submitted (a code in TOKEN_SPENT_FATE), the token is recorded as refused, so
+ * presenting it again says so. Any other failure leaves it recorded as used,
+ * including a retryable one such as a failed token grant: its code does not
+ * prove the request never left, and "used" only costs a read of the orders.
  */
 async function sendAfterTokenSpent<T>(
   token: unknown,
@@ -4174,7 +4214,8 @@ export class TastytradeMCPServer {
    *   annotation lookup → read-only gate → rate limit → argument-shape guard →
    *   account-scope gate → handleToolCall → structured-error adaptation.
    *
-   * The shape guard includes the forbidden-key and required-argument checks.
+   * The shape guard includes the forbidden-key check and the required-argument
+   * checks (present, and a string where the schema declares one).
    *
    * Admission comes before all of it. Once shutdown has begun a call is refused
    * here, before any lookup, charge or account check, so a refused call costs
@@ -4288,7 +4329,8 @@ export class TastytradeMCPServer {
           hint: "Remove that key and send only the fields this tool's inputSchema declares.",
         });
       }
-      // Before the account gate, which lets a call naming no account through.
+      // Both required-argument checks come before the account gate, which lets a
+      // call naming no account through, and before any path is built.
       const missing = missingRequiredArguments(
         this.inputSchemas.get(name),
         args,
@@ -4300,6 +4342,21 @@ export class TastytradeMCPServer {
           message: `Arguments for "${name}" are missing ${list}, which this tool requires, so nothing was sent.`,
           retryable: false,
           hint: "Send every argument tools/list marks required for this tool.",
+        });
+      }
+      const mistyped = mistypedRequiredArguments(
+        this.inputSchemas.get(name),
+        args,
+      );
+      if (mistyped.length > 0) {
+        const list = mistyped
+          .map(({ key, got }) => `\`${key}\` as ${got}`)
+          .join(", ");
+        throw toolError({
+          code: "validation",
+          message: `Arguments for "${name}" give ${list}, where this tool takes a string, so nothing was sent.`,
+          retryable: false,
+          hint: 'Send each of these arguments as one string, for example "12345" rather than ["12345"] or {"id": "12345"}.',
         });
       }
       // The fifth step. Above the whole switch rather than in the 32 arms that
