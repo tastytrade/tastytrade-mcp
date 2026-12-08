@@ -87,12 +87,17 @@ jobs:
 
       # Only on failure, and only if an open report is not already sitting there —
       # a nightly cron that files a fresh issue every morning trains people to
-      # ignore the label.
-      # Only on failure, and only if an open report is not already sitting there —
-      # a nightly cron that files a fresh issue every morning trains people to
-      # ignore the label.
+      # ignore the label. The issue description always holds the latest report;
+      # a comment is added only when the report changed, so a long-lived advisory
+      # does not produce a comment every night.
+      #
+      # Both reporting steps run only on the default branch: a manual dispatch
+      # from another branch audits that branch's lockfile, and must not file or
+      # close the report about main.
+      # A scheduled run always runs on the default branch, so it passes on the
+      # event name alone, without depending on the repository being in its payload.
       - name: Open or update the advisory report
-        if: failure() && steps.audit.outcome == 'failure'
+        if: failure() && steps.audit.outcome == 'failure' && (github.event_name == 'schedule' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch))
         env:
           GH_TOKEN: ${{ github.token }}
           TITLE: "Dependency audit: HIGH/CRITICAL advisory on main"
@@ -111,7 +116,7 @@ jobs:
             printf '```\n'
             cat audit.txt
             printf '```\n\n'
-            printf '%s\n' "Dependabot usually has a bump open already; check the pull request list before hand-editing the lockfile. This issue is updated, not duplicated, on subsequent nights."
+            printf '%s\n' "Dependabot usually has a bump open already; check the pull request list before hand-editing the lockfile. The description is kept current each night, and this issue closes on the first clean night."
           } > issue-body.md
 
           # Exact-match on the title client-side. Passing a title containing a
@@ -121,10 +126,45 @@ jobs:
           existing=$(gh issue list --state open --limit 100 --json number,title \
                        --jq "[.[] | select(.title == \"$TITLE\")] | .[0].number // empty")
 
+          # A hash of the report, hidden in the body, tells the next night whether
+          # the advisories changed without parsing the text.
+          sha=$(sha256sum audit.txt | cut -d' ' -f1)
+          printf '\n<!-- audit-sha256: %s -->\n' "$sha" >> issue-body.md
+
           if [ -n "$existing" ]; then
-            gh issue comment "$existing" --body-file issue-body.md
-            echo "commented on existing issue #$existing"
+            old_body=$(gh issue view "$existing" --json body --jq .body)
+            gh issue edit "$existing" --body-file issue-body.md
+            case "$old_body" in
+              *"audit-sha256: $sha -->"*)
+                echo "report unchanged; updated issue #$existing without a comment"
+                ;;
+              *)
+                gh issue comment "$existing" --body "The advisory report changed; the description now shows it. Run: $RUN_URL"
+                echo "report changed; updated and commented on issue #$existing"
+                ;;
+            esac
           else
             gh issue create --title "$TITLE" --body-file issue-body.md --label dependencies \
               || gh issue create --title "$TITLE" --body-file issue-body.md
+          fi
+
+      # The other half of the report: when the audit passes, an open report is
+      # stale, so close it. A new one opens if an advisory returns.
+      - name: Close the advisory report
+        if: success() && (github.event_name == 'schedule' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch))
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TITLE: "Dependency audit: HIGH/CRITICAL advisory on main"
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+
+          existing=$(gh issue list --state open --limit 100 --json number,title \
+                       --jq "[.[] | select(.title == \"$TITLE\")] | .[0].number // empty")
+
+          if [ -n "$existing" ]; then
+            gh issue close "$existing" --comment "The nightly dependency audit passed: $RUN_URL. Closing; a new report opens if an advisory returns."
+            echo "closed issue #$existing"
+          else
+            echo "no open report to close"
           fi
