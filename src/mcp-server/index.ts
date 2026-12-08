@@ -486,13 +486,15 @@ function legQuantityRefusal(err: LegQuantityError): any {
 }
 
 /**
- * The shape an `external_identifier` must have. tastytrade publishes no limit, and
- * the value is echoed on every order read an agent makes, so it is held to a short,
- * inert charset. UUIDs and ULIDs, with or without a prefix, fit.
+ * The shape an `external_identifier` must have, advertised on dry-run and place
+ * and enforced from this same object by validateExternalIdentifier.
+ *
+ * The limits are ours. tastytrade's order schema types the field only as a string
+ * (developer.tastytrade.com/openapi/orders.json), and its idempotency guide
+ * (developer.tastytrade.com/docs/guides/idempotency-and-retries) states no length
+ * or character set. The value is echoed on every order read an agent makes, so it
+ * is held to a short, inert charset. UUIDs and ULIDs, with or without a prefix, fit.
  */
-const EXTERNAL_IDENTIFIER_PATTERN = /^[A-Za-z0-9._:-]{1,64}$/;
-
-/** The advertised form of the same rule, shared by dry-run and place. */
 const EXTERNAL_IDENTIFIER_PROPERTY = {
   type: "string",
   minLength: 1,
@@ -501,6 +503,10 @@ const EXTERNAL_IDENTIFIER_PROPERTY = {
   description:
     "Optional caller identifier for this order, sent as external-identifier.",
 };
+
+const EXTERNAL_IDENTIFIER_PATTERN = new RegExp(
+  EXTERNAL_IDENTIFIER_PROPERTY.pattern,
+);
 
 /**
  * Refuse an `external_identifier` that is present but unusable, or return null.
@@ -511,7 +517,13 @@ const EXTERNAL_IDENTIFIER_PROPERTY = {
  */
 function validateExternalIdentifier(value: unknown): any | null {
   if (value === undefined) return null;
-  if (typeof value === "string" && EXTERNAL_IDENTIFIER_PATTERN.test(value)) {
+  const { minLength, maxLength } = EXTERNAL_IDENTIFIER_PROPERTY;
+  if (
+    typeof value === "string" &&
+    value.length >= minLength &&
+    value.length <= maxLength &&
+    EXTERNAL_IDENTIFIER_PATTERN.test(value)
+  ) {
     return null;
   }
   const got =
@@ -523,7 +535,7 @@ function validateExternalIdentifier(value: unknown): any | null {
   return errorResult({
     code: "validation",
     message:
-      "Invalid external_identifier. It must be a string of 1-64 characters " +
+      `Invalid external_identifier. It must be a string of ${minLength}-${maxLength} characters ` +
       `from A-Z, a-z, 0-9, '.', '_', ':' and '-', got ${got}.`,
     retryable: false,
     hint: "Pass a unique value per intended order, such as a UUID, or omit external_identifier.",
@@ -573,10 +585,18 @@ function unsentExternalIdentifierRefusal(name: string, args: any): any | null {
   });
 }
 
-const EXTERNAL_IDENTIFIER_MISSPELLINGS = [
-  "external-identifier",
-  "externalIdentifier",
-] as const;
+/**
+ * Whether `key` is external_identifier, or its short form external_id, written
+ * with other case or separators: `externalIdentifier`, `External-Identifier`,
+ * `external_id`, `externalId` and so on. No order tool has a parameter that
+ * folds to either name, so this cannot refuse a real argument; a test checks
+ * that against every property the order tools advertise.
+ */
+export function isMisspelledExternalIdentifierKey(key: string): boolean {
+  if (key === "external_identifier") return false;
+  const folded = key.toLowerCase().replace(/[\s._-]/g, "");
+  return folded === "externalidentifier" || folded === "externalid";
+}
 
 /**
  * Refuse an identifier sent under a misspelled key to any order tool, or return
@@ -596,7 +616,9 @@ function misspelledExternalIdentifierRefusal(
   }
   const misspelled = (o: any): string | undefined =>
     o !== null && typeof o === "object"
-      ? EXTERNAL_IDENTIFIER_MISSPELLINGS.find((k) => o[k] !== undefined)
+      ? Object.keys(o).find(
+          (k) => isMisspelledExternalIdentifierKey(k) && o[k] !== undefined,
+        )
       : undefined;
   let where = misspelled(args) ?? null;
   if (where === null) {

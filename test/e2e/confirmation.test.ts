@@ -39,6 +39,7 @@ import { GATED_ROUTES } from "../../src/api-client.js";
 import {
   MCP_ORDER_SOURCE,
   TOOL_ANNOTATIONS,
+  isMisspelledExternalIdentifierKey,
 } from "../../src/mcp-server/index.js";
 import { accessClassFor } from "../../src/mcp-server/annotations.js";
 
@@ -1334,8 +1335,9 @@ describe("external_identifier is refused where it would be dropped", () => {
 
 describe("a misspelled external_identifier key is refused, not dropped", () => {
   /**
-   * No tool reads `external-identifier` or `externalIdentifier`, so before this
-   * the order went through and the identifier was lost without a word.
+   * No tool reads `external-identifier`, `externalId` or any other spelling of
+   * external_identifier, so before this the order went through and the
+   * identifier was lost without a word.
    */
   const FLOWS: ReadonlyArray<{
     dryRun: string;
@@ -1363,8 +1365,17 @@ describe("a misspelled external_identifier key is refused, not dropped", () => {
       }),
     },
   ];
+  const MISSPELLINGS = [
+    "external-identifier",
+    "externalIdentifier",
+    "External_Identifier",
+    "EXTERNAL-IDENTIFIER",
+    "external identifier",
+    "external_id",
+    "externalId",
+  ];
   const CASES = FLOWS.flatMap((flow) =>
-    ["external-identifier", "externalIdentifier"].map((key) => ({
+    MISSPELLINGS.map((key) => ({
       ...flow,
       key,
     })),
@@ -1418,6 +1429,44 @@ describe("a misspelled external_identifier key is refused, not dropped", () => {
       "has no parameter orders[1].externalIdentifier",
     );
     expect(h.requests).toEqual([]);
+  });
+
+  it("matches no parameter an order tool advertises, so it cannot refuse a real argument", async () => {
+    const ORDER_TOOLS = new Set([
+      "tastytrade_dry_run_order",
+      "tastytrade_place_order",
+      "tastytrade_dry_run_complex_order",
+      "tastytrade_place_complex_order",
+      "tastytrade_dry_run_edit_order",
+      "tastytrade_edit_order",
+      "tastytrade_dry_run_edit_complex_order",
+      "tastytrade_edit_complex_order",
+      "tastytrade_dry_run_replace_order",
+      "tastytrade_replace_order",
+    ]);
+    const h = await boot([]);
+    const { tools } = await h.client.listTools();
+    const advertised = new Set<string>();
+    const walk = (node: unknown): void => {
+      if (node === null || typeof node !== "object") return;
+      const props = (node as { properties?: Record<string, unknown> })
+        .properties;
+      if (props) for (const key of Object.keys(props)) advertised.add(key);
+      for (const child of Object.values(node)) walk(child);
+    };
+    const orderTools = tools.filter((t) => ORDER_TOOLS.has(t.name));
+    expect(orderTools).toHaveLength(ORDER_TOOLS.size);
+    for (const tool of orderTools) walk(tool.inputSchema);
+
+    // A floor, so an empty walk cannot pass this vacuously.
+    expect(advertised.has("external_identifier")).toBe(true);
+    expect(advertised.has("order_id")).toBe(true);
+    expect([...advertised].filter(isMisspelledExternalIdentifierKey)).toEqual(
+      [],
+    );
+    expect(
+      MISSPELLINGS.filter((k) => !isMisspelledExternalIdentifierKey(k)),
+    ).toEqual([]);
   });
 });
 

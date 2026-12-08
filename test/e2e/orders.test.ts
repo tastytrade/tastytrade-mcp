@@ -27,6 +27,7 @@ import type { Harness, RecordedRequest, Route } from "./harness.js";
 import { _resetRateLimitsForTest } from "../../src/safety/rate-limit.js";
 import { _resetTokensForTest } from "../../src/safety/confirmation.js";
 import { MCP_ORDER_SOURCE } from "../../src/mcp-server/index.js";
+import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv-provider.js";
 
 /**
  * Order searches that name no start get one 30 days back from today (UTC), so
@@ -1237,6 +1238,68 @@ describe("single order: external_identifier", () => {
       expect(trace(h)).toContain(`POST ${ORDERS_URL}`);
     },
   );
+
+  it.each(["tastytrade_dry_run_order", "tastytrade_place_order"])(
+    "%s advertises exactly the limits the server enforces",
+    async (tool) => {
+      // The runtime check reads these same limits, so a widened schema would
+      // widen both and pass every runtime test. These values pin the schema.
+      h = await createHarness();
+      const { tools } = await h.client.listTools();
+      const schema = tools.find((t) => t.name === tool)?.inputSchema as {
+        properties?: Record<string, any>;
+      };
+      const property = schema?.properties?.external_identifier;
+      expect(property).toBeDefined();
+      const validate = new AjvJsonSchemaValidator().getValidator(property);
+      const passes = (v: unknown) => validate(v).valid;
+
+      const allowed = ["a", "A.b_C:d-9", "0123456789abcdef".repeat(4)];
+      expect(allowed.filter((v) => !passes(v))).toEqual([]);
+      const refused = [
+        "x".repeat(65),
+        "aéb",
+        ...OUTSIDE_THE_SET.map((c) => `a${c}b`),
+        ...BAD_IDENTIFIERS.map(([, v]) => v),
+      ];
+      expect(refused.filter(passes)).toEqual([]);
+      expect(property.description).toContain(
+        `${property.minLength}-${property.maxLength} characters from A-Z, a-z, 0-9, '.', '_', ':' and '-'`,
+      );
+    },
+  );
+
+  it("tells a repeat of a place_order that already used its token to read live orders before any new dry-run", async () => {
+    // The caller's own request timer can fire after the order was sent. The
+    // order is placed, the caller never sees it, and repeats the same call.
+    h = await createHarness({ routes: placeRoutes() });
+    const token = await tokenFor(h, WITH_ID);
+    const args = { ...WITH_ID, confirmation_token: token };
+    await callOk(h, "tastytrade_place_order", args);
+
+    const err = (await callError(h, "tastytrade_place_order", args)) as {
+      code: string;
+      message: string;
+      retryable?: boolean;
+      hint?: string;
+    };
+    const hint = err.hint ?? "";
+
+    expect(err.code).toBe("dry_run_required");
+    expect(err.retryable).toBe(false);
+    expect(err.message).toContain("the order may already have been placed");
+    expect(hint).toMatch(
+      /^First read tastytrade_get_live_orders for this account and look for the order, by the external_identifier you sent/,
+    );
+    expect(hint.indexOf("tastytrade_get_live_orders")).toBeLessThan(
+      hint.indexOf("tastytrade_dry_run_order"),
+    );
+    expect(`${err.message} ${hint}`).not.toMatch(
+      /never issued|expired|no record/,
+    );
+    // The repeat sent nothing.
+    expect(trace(h).filter((t) => t === `POST ${ORDERS_URL}`)).toHaveLength(1);
+  });
 
   it("place_order says the token is not an idempotency key, and names the identifier", async () => {
     // The token stops one token being replayed and nothing more. tastytrade
