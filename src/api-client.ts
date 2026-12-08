@@ -760,8 +760,20 @@ export function withDefaultOrderSearchStart(
  */
 const LIVE_ORDERS_PER_PAGE = 200;
 
-/** Most `/orders/live` pages read; a longer list is refused (10,000 orders). */
+/** Most `/orders/live` pages read; a page 0 naming more is refused. */
 const MAX_LIVE_ORDER_PAGES = 50;
+
+/**
+ * Most orders one live-orders read returns: 10,000, MAX_LIVE_ORDER_PAGES full
+ * pages. The paged read refuses a page holding more than LIVE_ORDERS_PER_PAGE
+ * orders, and a page 0 whose total-pages or total-items is over the bound,
+ * so a pass holds at most this many orders plus the one response it refuses.
+ * Before 20261012 the customer endpoint returns every order in one response,
+ * with no cap in the release notes; that read refuses a response holding
+ * more than this, or a total-items over it, so the list has one ceiling
+ * whichever version is selected.
+ */
+const MAX_LIVE_ORDERS = MAX_LIVE_ORDER_PAGES * LIVE_ORDERS_PER_PAGE;
 
 /** Full reads of a live-orders list tried before reporting it as moving. */
 const LIVE_ORDER_READ_ATTEMPTS = 3;
@@ -933,14 +945,16 @@ function zeroPagesContradiction(
  * API sends both on every page, including an empty list's, and they are the
  * only way to tell whether more pages follow and whether every order came
  * back. A page without a block is an upstream_error, an empty page 0
- * included, and so is a page 0 whose total-pages is over
- * MAX_LIVE_ORDER_PAGES. Offset pages are not a snapshot: an order updated
- * between two page reads can sort onto a page already read, which shows as
- * an id seen on two pages or as totals that differ from page 0's, and the
- * pass reports the list as moved. One page holding the same id twice is
- * reported as repeated. The pass ends at the last page the totals name; an
- * empty page before it, orders on a page 0 whose total-pages is 0, or a
- * count of orders that differs from `total-items`, is a contradiction.
+ * included, and so is a page holding more than LIVE_ORDERS_PER_PAGE orders
+ * or a page 0 whose total-pages is over MAX_LIVE_ORDER_PAGES or whose
+ * total-items is over MAX_LIVE_ORDERS, each refused before the next page is
+ * requested and without a second pass. Offset pages are not a snapshot: an
+ * order updated between two page reads can sort onto a page already read,
+ * which shows as an id seen on two pages or as totals that differ from page
+ * 0's, and the pass reports the list as moved. One page holding the same id
+ * twice is reported as repeated. The pass ends at the last page the totals
+ * name; an empty page before it, orders on a page 0 whose total-pages is 0,
+ * or a count of orders that differs from `total-items`, is a contradiction.
  */
 async function readLiveOrderPagesOnce(
   path: string,
@@ -958,12 +972,22 @@ async function readLiveOrderPagesOnce(
         `The tastytrade API answered page ${pageOffset} of ${path} without a pagination block, so it cannot be told whether more pages follow. No partial list is returned and no state was changed.`,
       );
     }
+    if (page.rows.length > LIVE_ORDERS_PER_PAGE) {
+      throw liveOrdersUnreadable(
+        `The tastytrade API answered page ${pageOffset} of ${path} with ${page.rows.length} orders, more than the ${LIVE_ORDERS_PER_PAGE} per page this server asked for. No partial list is returned and no state was changed.`,
+      );
+    }
     pages.push([page.ids, paging.totalItems, paging.totalPages]);
     const moved = (what: string): LiveOrderPass => ({ moved: what, pages });
     if (!first) {
       if (paging.totalPages > MAX_LIVE_ORDER_PAGES) {
         throw liveOrdersUnreadable(
           `${path} has ${paging.totalPages} pages of live orders, more than the ${MAX_LIVE_ORDER_PAGES} this server reads; refusing to return a partial list. No state was changed.`,
+        );
+      }
+      if ((paging.totalItems ?? 0) > MAX_LIVE_ORDERS) {
+        throw liveOrdersUnreadable(
+          `${path} has ${paging.totalItems} live orders, more than the ${MAX_LIVE_ORDERS} this server reads; refusing to return a partial list. No state was changed.`,
         );
       }
       first = paging;
@@ -2230,10 +2254,11 @@ export class TastytradeClient {
    * Every page of an `/orders/live` list at LIVE_ORDERS_PER_PAGE, concatenated.
    * This is the reconciliation read after an in-doubt write, so it returns the
    * complete list or an upstream_error, never part of it. Every page must
-   * carry `total-items` and `total-pages`, and the orders returned must number
-   * `total-items`. A pass that finds the list moved, its orders disagreeing
-   * with their totals, or a page holding an order twice (see
-   * readLiveOrderPagesOnce), starts again from page 0, up to
+   * carry `total-items` and `total-pages` and hold no more than the per-page
+   * asked for, the orders returned must number `total-items`, and the list
+   * is at most MAX_LIVE_ORDERS long. A pass that finds the list moved, its
+   * orders disagreeing with their totals, or a page holding an order twice
+   * (see readLiveOrderPagesOnce), starts again from page 0, up to
    * LIVE_ORDER_READ_ATTEMPTS passes (see readLiveOrdersUntilComplete). Every
    * request after the first is billed as upstream call debt.
    */
@@ -2262,10 +2287,12 @@ export class TastytradeClient {
    * An `/orders/live` list from an API version that does not page it, read in
    * one request with the caller's params only. A `pagination` block is not
    * expected; one that names more than one page is an upstream_error, since
-   * only page 0 was read. When a block is sent, its `total-pages` of 0 or
-   * `total-items` must agree with the orders returned. A response where they
-   * do not, or that holds the same order twice, is read again, as the paged
-   * read is. Every request after the first is billed as upstream call debt.
+   * only page 0 was read. So is a response holding more than MAX_LIVE_ORDERS
+   * orders or naming a `total-items` over it, the most the paged read
+   * returns. When a block is sent, its `total-pages` of 0 or `total-items`
+   * must agree with the orders returned. A response where they do not, or
+   * that holds the same order twice, is read again, as the paged read is.
+   * Every request after the first is billed as upstream call debt.
    */
   private async getUnpagedLiveOrders(
     path: string,
@@ -2279,6 +2306,16 @@ export class TastytradeClient {
       if (page.paging && page.paging.totalPages > 1) {
         throw liveOrdersUnreadable(
           `The tastytrade API answered ${path} with ${page.paging.totalPages} pages, although API version 20250813, which TASTYTRADE_ACCEPT_VERSION=${acceptVersion()} selects, returns this list in one response. No partial list is returned and no state was changed.`,
+        );
+      }
+      if (page.rows.length > MAX_LIVE_ORDERS) {
+        throw liveOrdersUnreadable(
+          `The tastytrade API answered ${path} with ${page.rows.length} orders in one response, more than the ${MAX_LIVE_ORDERS} this server reads. No partial list is returned and no state was changed.`,
+        );
+      }
+      if ((page.paging?.totalItems ?? 0) > MAX_LIVE_ORDERS) {
+        throw liveOrdersUnreadable(
+          `${path} has ${page.paging?.totalItems} live orders, more than the ${MAX_LIVE_ORDERS} this server reads; refusing to return a partial list. No state was changed.`,
         );
       }
       const repeat = repeatedId(page.ids);

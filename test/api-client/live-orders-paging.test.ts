@@ -11,7 +11,8 @@
  * Accept-Version before 20261012, which does not page and is read in one
  * request. They are the reconciliation read after an in-doubt write, so a
  * malformed page, a page with no pagination block (an empty page 0 included)
- * or no total-items, more pages than the cap, a list that keeps moving
+ * or no total-items, a page holding more orders than the per-page asked for,
+ * more pages or orders than the cap, a list that keeps moving
  * between pages, pages that overlap the same way on every read, orders that
  * disagree with their own totals or a response that lists an order twice is
  * an upstream_error, never a partial or empty list.
@@ -1285,6 +1286,178 @@ describe("live orders by API version", () => {
       const err = await errorOf(client.getLiveOrders(ACCOUNT));
       expect(err.retryable).toBe(false);
       expect(err.message).toMatch(/whose total-items is missing/);
+      expect(seen).toHaveLength(1);
+    });
+  });
+});
+
+const ENDPOINTS = ["account", "customer"] as const;
+
+const livePath = (endpoint: "account" | "customer") =>
+  endpoint === "account" ? LIVE_PATH : "/customers/me/orders/live";
+
+/**
+ * Pages of `perPage` orders whatever per-page asks for, their ids unique
+ * across pages, each sent with `pagination`.
+ */
+const fixedPages =
+  (perPage: number, pagination: Record<string, unknown>): PageReply =>
+  (config) => ({
+    data: {
+      items: orderRows(
+        perPage,
+        (params(config)["page-offset"] as number) * perPage,
+      ),
+    },
+    pagination,
+  });
+
+/**
+ * A live-orders read returns at most 10,000 orders: 50 pages at the 200 per
+ * page it asks for. A page holding more than it asked for, or totals naming a
+ * longer list, is refused on the page that shows it, before the next request.
+ */
+describe("live orders bounded at 10,000", () => {
+  pinAcceptVersion("20261012");
+
+  it.each(ENDPOINTS)(
+    "refuses 50 pages of 20,000 orders on the %s endpoint after reading page 0",
+    async (endpoint) => {
+      const { client, seen } = recordingClient(
+        fixedPages(20_000, { "total-items": 1_000_000, "total-pages": 50 }),
+      );
+      const err = await errorOf(readLive(client, endpoint));
+      expect(err.code).toBe("upstream_error");
+      expect(err.retryable).toBe(false);
+      expect(err.message).toBe(
+        `The tastytrade API answered page 0 of ${livePath(endpoint)} with 20000 orders, more than the 200 per page this server asked for. No partial list is returned and no state was changed.`,
+      );
+      expect(err.hint).toMatch(/tastytrade_search_orders/);
+      expect(seen).toHaveLength(1);
+    },
+  );
+
+  it.each(ENDPOINTS)(
+    "refuses a page 0 of 201 orders on the %s endpoint, although its totals agree with it",
+    async (endpoint) => {
+      const { client, seen } = recordingClient(
+        fixedPages(201, { "total-items": 201, "total-pages": 1 }),
+      );
+      const err = await errorOf(readLive(client, endpoint));
+      expect(err.code).toBe("upstream_error");
+      expect(err.retryable).toBe(false);
+      expect(err.message).toMatch(
+        /^The tastytrade API answered page 0 of \S+ with 201 orders, more than the 200 per page/,
+      );
+      expect(seen).toHaveLength(1);
+    },
+  );
+
+  it("refuses a later page of 201 orders before requesting the next page", async () => {
+    // Read to the end, the three pages hold the 601 orders total-items names.
+    const { client, seen } = recordingClient((config) => {
+      const offset = params(config)["page-offset"] as number;
+      return {
+        data: { items: orderRows(offset === 1 ? 201 : 200, offset * 1000) },
+        pagination: { "total-items": 601, "total-pages": 3 },
+      };
+    });
+    const err = await errorOf(client.getLiveOrders(ACCOUNT));
+    expect(err.code).toBe("upstream_error");
+    expect(err.retryable).toBe(false);
+    expect(err.message).toBe(
+      `The tastytrade API answered page 1 of ${LIVE_PATH} with 201 orders, more than the 200 per page this server asked for. No partial list is returned and no state was changed.`,
+    );
+    expect(offsets(seen)).toEqual([0, 1]);
+  });
+
+  it.each(
+    ENDPOINTS.flatMap((endpoint) =>
+      [
+        [200, 10_001, 50],
+        [3, 1_000_000, 1],
+      ].map(([rows, totalItems, totalPages]) => ({
+        endpoint,
+        rows,
+        totalItems,
+        totalPages,
+      })),
+    ),
+  )(
+    "refuses a page 0 on the $endpoint endpoint whose total-items is $totalItems, without reading further",
+    async ({ endpoint, rows, totalItems, totalPages }) => {
+      const { client, seen } = recordingClient(
+        fixedPages(rows, {
+          "total-items": totalItems,
+          "total-pages": totalPages,
+        }),
+      );
+      const err = await errorOf(readLive(client, endpoint));
+      expect(err.code).toBe("upstream_error");
+      expect(err.retryable).toBe(false);
+      expect(err.message).toBe(
+        `${livePath(endpoint)} has ${totalItems} live orders, more than the 10000 this server reads; refusing to return a partial list. No state was changed.`,
+      );
+      expect(err.hint).toMatch(/tastytrade_search_orders/);
+      expect(seen).toHaveLength(1);
+    },
+  );
+
+  it.each(ENDPOINTS)(
+    "returns a list of exactly 10,000 orders on the %s endpoint, 50 full pages",
+    async (endpoint) => {
+      const { client, seen } = recordingClient(
+        fixedPages(200, { "total-items": 10_000, "total-pages": 50 }),
+      );
+      expect(await readLive(client, endpoint)).toEqual(orderRows(10_000));
+      expect(offsets(seen)).toEqual(Array.from({ length: 50 }, (_, i) => i));
+    },
+  );
+
+  describe("pinned to 20250813, where the customer list is one response", () => {
+    pinAcceptVersion("20250813");
+
+    const customerParams = { "account-numbers[]": [ACCOUNT] };
+
+    it("returns a customer list of exactly 10,000 orders", async () => {
+      const { client, seen } = recordingClient(() => ({
+        data: { items: orderRows(10_000) },
+      }));
+      expect(await client.getCustomerLiveOrders("me", customerParams)).toEqual(
+        orderRows(10_000),
+      );
+      expect(seen).toHaveLength(1);
+    });
+
+    it("refuses a customer list of 10,001 orders without reading it again", async () => {
+      const { client, seen } = recordingClient(() => ({
+        data: { items: orderRows(10_001) },
+      }));
+      const err = await errorOf(
+        client.getCustomerLiveOrders("me", customerParams),
+      );
+      expect(err.code).toBe("upstream_error");
+      expect(err.retryable).toBe(false);
+      expect(err.message).toBe(
+        "The tastytrade API answered /customers/me/orders/live with 10001 orders in one response, more than the 10000 this server reads. No partial list is returned and no state was changed.",
+      );
+      expect(err.hint).toMatch(/tastytrade_search_orders/);
+      expect(seen).toHaveLength(1);
+    });
+
+    it("refuses a customer list whose block names 10,001 orders without reading it again", async () => {
+      const { client, seen } = recordingClient(() => ({
+        data: { items: orderRows(3) },
+        pagination: { "total-items": 10_001, "total-pages": 1 },
+      }));
+      const err = await errorOf(
+        client.getCustomerLiveOrders("me", customerParams),
+      );
+      expect(err.code).toBe("upstream_error");
+      expect(err.retryable).toBe(false);
+      expect(err.message).toBe(
+        "/customers/me/orders/live has 10001 live orders, more than the 10000 this server reads; refusing to return a partial list. No state was changed.",
+      );
       expect(seen).toHaveLength(1);
     });
   });
