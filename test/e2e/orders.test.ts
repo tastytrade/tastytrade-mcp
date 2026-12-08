@@ -1237,6 +1237,31 @@ describe("single order: external_identifier", () => {
       expect(trace(h)).toContain(`POST ${ORDERS_URL}`);
     },
   );
+
+  it("place_order says the token is not an idempotency key, and names the identifier", async () => {
+    // The token stops one token being replayed and nothing more. tastytrade
+    // does not deduplicate orders, so an agent that reads a fresh token as a
+    // retry guard can place the same order twice. The advertised description
+    // must say that, and say what to send instead.
+    h = await createHarness();
+    const { tools } = await h.client.listTools();
+    const description =
+      tools.find((t) => t.name === "tastytrade_place_order")?.description ?? "";
+
+    const sentences = description
+      .split(/(?<=\.)\s+/)
+      .filter((s) => /idempotency key/i.test(s));
+    expect(sentences).toHaveLength(1);
+    const [sentence] = sentences;
+    expect(sentence).toMatch(/\bis NOT an idempotency key\b/);
+    expect(sentence).toMatch(/\btastytrade does not deduplicate orders\b/);
+    expect(sentence).toMatch(
+      /a fresh dry-run plus place submits a second order/,
+    );
+    expect(sentence).toMatch(
+      /pass a unique `external_identifier` per intended order/,
+    );
+  });
 });
 
 describe("single order: cancel", () => {
