@@ -20,7 +20,7 @@ import { TOOL_ERROR_CODES } from "../../src/safety/errors.js";
 /**
  * Identifiers in descriptions that are not error codes or schema names: a ToolError
  * field, the broker's own error names, the ids of the checks a dry-run route reports
- * as not run, a configuration variable and streaming message names.
+ * as not run, configuration variables and streaming message names.
  */
 const OTHER_IDENTIFIERS = [
   "retry_after_ms",
@@ -41,6 +41,7 @@ const OTHER_IDENTIFIERS = [
   "account_margin_call",
   "account_risk_reducing_only",
   "MAX_ORDER_NOTIONAL_USD",
+  "TASTYTRADE_MAX_RESULT_BYTES",
   "SHORT_TERM",
   "CHANNEL_REQUEST",
   "FEED_SETUP",

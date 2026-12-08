@@ -67,6 +67,11 @@ export function resolveMaxResultBytes(): number {
 
 const utf8 = (s: string): number => Buffer.byteLength(s, "utf8");
 
+/** The UTF-8 bytes of a value's compact JSON: what the limit counts. */
+export function compactJsonBytes(value: unknown): number {
+  return utf8(JSON.stringify(value) ?? "");
+}
+
 /** A JSON text's compact size; text that is not JSON counts as itself. */
 function compactTextBytes(text: string): number {
   let parsed: unknown;
@@ -75,7 +80,7 @@ function compactTextBytes(text: string): number {
   } catch {
     return utf8(text);
   }
-  return utf8(JSON.stringify(parsed));
+  return compactJsonBytes(parsed);
 }
 
 /** The text blocks of a tool result. Other block types are not counted. */
@@ -106,10 +111,23 @@ export function measureToolResult(result: { content?: unknown }): number {
 
 /** The size of a resource body: a string as itself, anything else as compact JSON. */
 export function measureResourceBody(value: unknown): number {
-  return typeof value === "string"
-    ? utf8(value)
-    : utf8(JSON.stringify(value) ?? "");
+  return typeof value === "string" ? utf8(value) : compactJsonBytes(value);
 }
+
+/** The first sentence of a read's refusal hint. */
+export const READ_REFUSAL_LEAD =
+  "The call made no change; repeating it unchanged will give the same answer.";
+
+/**
+ * What an order search too large for one result can ask for instead. The
+ * search reads its pages against the limit and refuses with this hint too.
+ */
+export const ORDER_SEARCH_CAP_HINT =
+  "Ask for less: a narrower start_date and end_date, a status or underlying_symbol filter, or one page at a time with page_offset and per_page.";
+
+/** The same for the complex-order list, which has no date or status filter. */
+export const COMPLEX_ORDERS_CAP_HINT =
+  "Ask for less: read one page at a time with page_offset and per_page.";
 
 /** What to suggest, for which tools. */
 export interface CapHintRow {
@@ -173,7 +191,13 @@ export const CAP_HINT_ROWS: readonly CapHintRow[] = [
       "tastytrade_search_customer_orders",
     ],
     names: [],
-    hint: "Ask for less: a narrower start_date and end_date, a status or underlying_symbol filter, or one page at a time with page_offset and per_page.",
+    hint: ORDER_SEARCH_CAP_HINT,
+  },
+  {
+    // The complex-order list, which also reads every page unless asked for one.
+    tools: ["tastytrade_get_complex_orders"],
+    names: [],
+    hint: COMPLEX_ORDERS_CAP_HINT,
   },
   {
     // Other lists that take both a page size and a date range.
@@ -185,7 +209,6 @@ export const CAP_HINT_ROWS: readonly CapHintRow[] = [
     // Lists that take a page size only.
     tools: [
       "tastytrade_get_active_equities",
-      "tastytrade_get_complex_orders",
       "tastytrade_get_future_option_products",
       "tastytrade_get_future_products",
       "tastytrade_get_futures",
@@ -224,7 +247,7 @@ export function capHintFor(toolName: string | undefined): string {
 function refusalLead(toolName: string | undefined): string {
   return isDryRun(toolName)
     ? "No order was placed or changed, and the confirmation token this dry run created was not returned, so it cannot be used; repeating the dry run unchanged will give the same answer."
-    : "The call made no change; repeating it unchanged will give the same answer.";
+    : READ_REFUSAL_LEAD;
 }
 
 const withSeparators = (n: number): string => n.toLocaleString("en-US");

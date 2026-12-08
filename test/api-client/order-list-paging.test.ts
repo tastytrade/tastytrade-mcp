@@ -8,12 +8,16 @@
  *
  * Today's complex orders come back in one response with no pagination block,
  * and are read once, strictly, as the unpaged live-orders read is.
+ *
+ * A full read is measured against the result limit as its pages arrive, and
+ * refused as result_too_large once it cannot fit, without reading further.
  */
 
 import { describe, it, expect, jest, afterEach } from "@jest/globals";
 import type { InternalAxiosRequestConfig } from "axios";
 import { TastytradeClient } from "../../src/api-client.js";
-import type { HttpAdapter } from "../../src/api-client.js";
+import type { HttpAdapter, ResultLimit } from "../../src/api-client.js";
+import { boundedDeep } from "../../src/safety/bounded-text.js";
 import { adaptError } from "../../src/safety/errors.js";
 import type { ToolError } from "../../src/safety/errors.js";
 
@@ -26,10 +30,16 @@ const SEARCH_HINT =
   "Repeating this read will not help. Narrow the search so fewer orders match (a later start_date, an earlier end_date, a status or an underlying_symbol), or read it one page at a time with page_offset and per_page; each page says how many orders match in total and whether it is the whole result.";
 const COMPLEX_HINT =
   "Repeating this read will not help. Read tastytrade_get_complex_orders one page at a time with page_offset and per_page, or read a strategy you can name with tastytrade_get_complex_order.";
+const LIVE_COMPLEX_INSTEAD =
+  "To check a complex order whose id you know, read it with tastytrade_get_complex_order; otherwise read tastytrade_get_complex_orders one page at a time with page_offset and per_page.";
+const LIVE_COMPLEX_HINT = `Repeating this read will not help. ${LIVE_COMPLEX_INSTEAD}`;
+const NO_CHANGE =
+  "The call made no change; repeating it unchanged will give the same answer.";
 
 /** A client whose adapter answers each request from `reply` and records it. */
 function recordingClient(
   reply: (config: InternalAxiosRequestConfig) => unknown,
+  resultLimit?: ResultLimit,
 ): { client: TastytradeClient; seen: InternalAxiosRequestConfig[] } {
   const seen: InternalAxiosRequestConfig[] = [];
   const adapter: HttpAdapter = (config) => {
@@ -44,7 +54,7 @@ function recordingClient(
   };
   const client = new TastytradeClient(
     { apiUrl: "https://api.cert.tastyworks.com" },
-    { adapter, tokenProvider: () => "t" },
+    { adapter, tokenProvider: () => "t", resultLimit },
   );
   return { client, seen };
 }
@@ -82,7 +92,11 @@ const pageOf = (
 });
 
 /** A server holding `list`, paged 200 at a time whatever is asked for. */
-function listServer(list: unknown[], totalItems = list.length) {
+function listServer(
+  list: unknown[],
+  totalItems = list.length,
+  resultLimit?: ResultLimit,
+) {
   return recordingClient((config) => {
     const offset = Number(params(config)["page-offset"] ?? 0);
     return pageOf(
@@ -91,7 +105,7 @@ function listServer(list: unknown[], totalItems = list.length) {
       Math.ceil(totalItems / 200),
       { "per-page": 200, "page-offset": offset },
     );
-  });
+  }, resultLimit);
 }
 
 const offsets = (seen: InternalAxiosRequestConfig[]) =>
@@ -325,6 +339,29 @@ describe("order search, one page", () => {
     expect((await page(orderRows(2), 2, 1)).complete).toBe(true);
   });
 
+  it("does not call a page complete when it is not page 0, or the block names a second page", async () => {
+    // Each page holds total-items orders, once each, so only the page number
+    // or total-pages can say it is not the whole result.
+    const page = (offset: number, pages: number) =>
+      recordingClient(() => pageOf(orderRows(2), 2, pages)).client.searchOrders(
+        ACCOUNT,
+        {
+          ...params535,
+          "page-offset": offset,
+          "per-page": 5,
+        },
+      );
+    expect(await page(1, 1)).toMatchObject({
+      complete: false,
+      page_offset: 1,
+    });
+    expect(await page(0, 2)).toMatchObject({
+      complete: false,
+      next_page_offset: 1,
+    });
+    expect((await page(0, 1)).complete).toBe(true);
+  });
+
   it("refuses one page with no pagination block", async () => {
     const { client, seen } = recordingClient(() => ({
       data: { items: orderRows(3) },
@@ -463,7 +500,7 @@ describe("today's complex orders", () => {
     expect(err).toMatchObject({
       code: "upstream_error",
       retryable: false,
-      hint: COMPLEX_HINT,
+      hint: LIVE_COMPLEX_HINT,
     });
     expect(err.message).toBe(
       `The tastytrade API answered ${LIVE_COMPLEX_PATH} without an items array, so the complex orders could not be read. No state was changed.`,
@@ -492,5 +529,146 @@ describe("today's complex orders", () => {
       `The tastytrade API listed order a twice in one response, the same on each of 3 reads of ${LIVE_COMPLEX_PATH}, so it cannot be told which copy is current. No partial list is returned and no state was changed.`,
     );
     expect(seen).toHaveLength(3);
+  });
+});
+
+describe("the result limit, read as the pages arrive", () => {
+  const START = { "start-date": "2026-01-01" };
+  const BIG = 1024 * 1024 * 1024;
+  const SEARCH_CAP_HINT =
+    "Ask for less: a narrower start_date and end_date, a status or underlying_symbol filter, or one page at a time with page_offset and per_page.";
+  const fmt = (n: number) => n.toLocaleString("en-US");
+  /** The compact-JSON bytes of a full read's result holding `rows`. */
+  const fullBytes = (rows: unknown[], total: number) =>
+    Buffer.byteLength(
+      JSON.stringify({ items: rows, complete: true, total_items: total }),
+      "utf8",
+    );
+  /** `n` rows of 50 JSON values each: the row, its id, legs and 47 numbers. */
+  const wideRows = (n: number) =>
+    Array.from({ length: n }, (_, i) => ({
+      id: i,
+      legs: new Array<number>(47).fill(0),
+    }));
+
+  it("stops a search at the page whose orders pass the byte limit", async () => {
+    const all = orderRows(535);
+    const limit = fullBytes(all.slice(0, 400), 535) - 1;
+    const { client, seen } = listServer(all, 535, { bytes: limit, nodes: BIG });
+    const err = await errorOf(client.searchOrders(ACCOUNT, START));
+    expect(err).toMatchObject({
+      code: "result_too_large",
+      retryable: false,
+      hint: `${NO_CHANGE} ${SEARCH_CAP_HINT}`,
+    });
+    expect(err.message).toBe(
+      `${SEARCH_PATH} has 535 orders on 3 pages, and a result holding the 400 on pages 0 to 1 already comes to ${fmt(limit + 1)} bytes as compact JSON, over the ${fmt(limit)}-byte limit for one tool result set by TASTYTRADE_MAX_RESULT_BYTES. The remaining pages were not read, and no partial list is returned. No state was changed.`,
+    );
+    // Page 2 is never asked for, and no second pass starts.
+    expect(offsets(seen)).toEqual([0, 1]);
+  });
+
+  it("returns a search at exactly the byte limit, and refuses it one byte under", async () => {
+    const all = orderRows(535);
+    const exact = fullBytes(all, 535);
+    const fits = listServer(all, 535, { bytes: exact, nodes: BIG });
+    expect(await fits.client.searchOrders(ACCOUNT, START)).toEqual({
+      items: all,
+      complete: true,
+      total_items: 535,
+    });
+    const over = listServer(all, 535, { bytes: exact - 1, nodes: BIG });
+    const err = await errorOf(over.client.searchOrders(ACCOUNT, START));
+    expect(err.code).toBe("result_too_large");
+    expect(err.message).toBe(
+      `${SEARCH_PATH} has 535 orders on 3 pages, and a result holding the 535 on pages 0 to 2 already comes to ${fmt(exact)} bytes as compact JSON, over the ${fmt(exact - 1)}-byte limit for one tool result set by TASTYTRADE_MAX_RESULT_BYTES. No partial list is returned. No state was changed.`,
+    );
+    expect(offsets(over.seen)).toEqual([0, 1, 2]);
+  });
+
+  it("stops at the page whose orders pass the node budget, however high the byte limit", async () => {
+    const all = wideRows(535);
+    // The result, its items array, complete and total_items, then 50 a row;
+    // the walk that bounds every result agrees on the count.
+    const exact = 4 + 535 * 50;
+    const whole = { items: all, complete: true, total_items: 535 };
+    const dropped = (budget: number) =>
+      boundedDeep(whole, { nodeBudget: budget }).tally.nodesDroppedByBudget;
+    expect([dropped(exact), dropped(exact - 1) > 0]).toEqual([0, true]);
+
+    const fits = listServer(all, 535, { bytes: BIG, nodes: exact });
+    expect(await fits.client.searchOrders(ACCOUNT, START)).toEqual(whole);
+
+    const limit = 4 + 400 * 50 - 1;
+    const { client, seen } = listServer(all, 535, { bytes: BIG, nodes: limit });
+    const err = await errorOf(client.searchOrders(ACCOUNT, START));
+    expect(err).toMatchObject({
+      code: "result_too_large",
+      retryable: false,
+      hint: `${NO_CHANGE} ${SEARCH_CAP_HINT}`,
+    });
+    expect(err.message).toBe(
+      `${SEARCH_PATH} has 535 orders on 3 pages, and a result holding the 400 on pages 0 to 1 already comes to 20,004 JSON values, over the 20,003 one tool result can carry. The remaining pages were not read, and no partial list is returned. No state was changed.`,
+    );
+    expect(offsets(seen)).toEqual([0, 1]);
+  });
+
+  it("holds the complex-order list to the limit, with the complex-order hint", async () => {
+    const all = orderRows(201);
+    const limit = fullBytes(all.slice(0, 200), 201) - 1;
+    const { client, seen } = listServer(all, 201, { bytes: limit, nodes: BIG });
+    const err = await errorOf(client.getComplexOrders(ACCOUNT));
+    expect(err).toMatchObject({
+      code: "result_too_large",
+      retryable: false,
+      hint: `${NO_CHANGE} Ask for less: read one page at a time with page_offset and per_page.`,
+    });
+    expect(err.message).toBe(
+      `${COMPLEX_PATH} has 201 complex orders on 2 pages, and a result holding the 200 on page 0 already comes to ${fmt(limit + 1)} bytes as compact JSON, over the ${fmt(limit)}-byte limit for one tool result set by TASTYTRADE_MAX_RESULT_BYTES. The remaining pages were not read, and no partial list is returned. No state was changed.`,
+    );
+    expect(offsets(seen)).toEqual([0]);
+  });
+
+  it("refuses one page over the node budget instead of letting it be cut short", async () => {
+    // The result, items and six paging fields, then 50 values a row.
+    const exact = 8 + 200 * 50;
+    const page = (nodes: number) =>
+      recordingClient(() => pageOf(wideRows(200), 535, 3), {
+        bytes: BIG,
+        nodes,
+      }).client.searchOrders(ACCOUNT, {
+        ...START,
+        "page-offset": 0,
+        "per-page": 200,
+      });
+    expect((await page(exact)).items).toHaveLength(200);
+    const err = await errorOf(page(exact - 1));
+    expect(err).toMatchObject({
+      code: "result_too_large",
+      retryable: false,
+      hint: `${NO_CHANGE} Ask for less: a smaller per_page.`,
+    });
+    expect(err.message).toBe(
+      `Page 0 of ${SEARCH_PATH}, with its totals, holds 10,008 JSON values, over the 10,007 one tool result can carry. No partial list is returned and no state was changed.`,
+    );
+  });
+
+  it("refuses today's complex orders over the node budget, after one read", async () => {
+    // The array, then 50 values a row.
+    const rows = wideRows(10);
+    const read = (nodes: number) =>
+      recordingClient(() => ({ data: { items: rows } }), { bytes: BIG, nodes });
+    expect(await read(501).client.getLiveComplexOrders(ACCOUNT)).toEqual(rows);
+    const { client, seen } = read(500);
+    const err = await errorOf(client.getLiveComplexOrders(ACCOUNT));
+    expect(err).toMatchObject({
+      code: "result_too_large",
+      retryable: false,
+      hint: `${NO_CHANGE} ${LIVE_COMPLEX_INSTEAD}`,
+    });
+    expect(err.message).toBe(
+      `The tastytrade API answered ${LIVE_COMPLEX_PATH} with 10 complex orders in one response, holding 501 JSON values, over the 500 one tool result can carry. No partial list is returned and no state was changed.`,
+    );
+    expect(seen).toHaveLength(1);
   });
 });

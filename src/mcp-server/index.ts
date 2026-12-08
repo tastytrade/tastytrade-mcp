@@ -3610,7 +3610,13 @@ export class TastytradeMCPServer {
     // assertCredentialTargetAllowed for why this refuses rather than warns.
     assertCredentialTargetAllowed(resolvedConfig.apiUrl);
 
-    this.client = new TastytradeClient(resolvedConfig, clientOptions);
+    // The full order-list reads measure their pages against the same limit
+    // and node budget the result is held to below, so a list that cannot be
+    // returned is refused before the rest of it is read.
+    this.client = new TastytradeClient(resolvedConfig, {
+      ...clientOptions,
+      resultLimit: { bytes: this.maxResultBytes, nodes: MAX_RESULT_NODES },
+    });
 
     // The client is the directory: `getAccounts()` is GET /customers/me/accounts,
     // which is the credential describing its own reach. Nothing is fetched here

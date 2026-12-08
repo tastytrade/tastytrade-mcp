@@ -320,21 +320,21 @@ describe("the hints", () => {
     }
   });
 
-  it("put every read tool that takes per_page in a dated row or the paged row", () => {
-    // The order searches have a dated row of their own; the other dated lists
-    // share one.
+  it("put every read tool that takes per_page in a dated row or a paged row", () => {
+    // The order searches have a dated row of their own, and the complex-order
+    // list a paged one; the other dated and paged lists share one each.
     const dated = CAP_HINT_ROWS.filter((r) => r.hint.includes("start_date"));
-    const paged = CAP_HINT_ROWS.find(
+    const paged = CAP_HINT_ROWS.filter(
       (r) => !dated.includes(r) && r.hint.includes("per_page"),
     );
     expect(dated).toHaveLength(2);
-    expect(paged).toBeDefined();
+    expect(paged).toHaveLength(2);
     const paging = READ_TOOLS.filter((t) => hasParam(t, "per_page"));
     expect(paging.length).toBeGreaterThan(8);
     for (const tool of paging) {
       const listed = hasParam(tool, "start_date")
         ? dated.some((r) => r.tools.includes(tool.name))
-        : paged?.tools.includes(tool.name);
+        : paged.some((r) => r.tools.includes(tool.name));
       expect([tool.name, listed]).toEqual([tool.name, true]);
     }
     // And the rows hold nothing that does not page.
@@ -343,7 +343,7 @@ describe("the hints", () => {
       expect(tool && hasParam(tool, "per_page")).toBe(true);
       expect(tool && hasParam(tool, "start_date")).toBe(true);
     }
-    for (const name of paged?.tools ?? []) {
+    for (const name of paged.flatMap((r) => r.tools)) {
       const tool = READ_TOOLS.find((t) => t.name === name);
       expect(tool && hasParam(tool, "per_page")).toBe(true);
       expect(tool && hasParam(tool, "start_date")).toBe(false);
