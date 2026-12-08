@@ -14,7 +14,14 @@
  * which carries the bearer token) is copied along the way.
  */
 
-import { describe, it, expect, beforeEach, afterEach } from "@jest/globals";
+import {
+  describe,
+  it,
+  expect,
+  beforeEach,
+  afterEach,
+  jest,
+} from "@jest/globals";
 import { createHarness, callError } from "./harness.js";
 import type { Harness } from "./harness.js";
 import { _resetRateLimitsForTest } from "../../src/safety/rate-limit.js";
@@ -61,6 +68,7 @@ beforeEach(() => {
 afterEach(async () => {
   await h?.close();
   h = undefined;
+  jest.restoreAllMocks();
 });
 
 // ---------------------------------------------------------------------------
@@ -175,9 +183,13 @@ describe("error taxonomy: retry metadata", () => {
   it("carries retry_after_ms on the local limiter, with no upstream status", async () => {
     // The order cap is 20/sec and cancel_order is destructive, so the
     // twenty-first call is refused locally and never reaches the transport.
+    // The wall clock is frozen so the twenty calls cannot span the 50 ms it
+    // takes the bucket to refill a token.
+    jest.spyOn(Date, "now").mockReturnValue(Date.now());
     h = await createHarness({
       routes: [{ matcher: /\/orders\//, reply: { data: {} } }],
     });
+    _resetRateLimitsForTest();
 
     for (let i = 0; i < 20; i++) {
       await h.client.callTool({
