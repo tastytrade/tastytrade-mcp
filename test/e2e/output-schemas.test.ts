@@ -404,10 +404,16 @@ describe("recorded sandbox payloads satisfy the advertised outputSchema", () => 
 
   it.each(RECORDED)("%s", async (tool) => {
     const payload = loadFixture(tool);
-    // The live-order reads accept a page only through its pagination block.
+    // The live-order reads accept a page only through its pagination block,
+    // whose total-items must count the orders returned.
     const harness = await armedClient(
       payload,
-      LIVE_ORDER_TOOLS.has(tool) ? { "total-pages": 1 } : undefined,
+      LIVE_ORDER_TOOLS.has(tool)
+        ? {
+            "total-pages": 1,
+            "total-items": (payload as { items: unknown[] }).items.length,
+          }
+        : undefined,
     );
 
     // A validation failure surfaces as a THROWN McpError from callTool, not as
@@ -1675,7 +1681,7 @@ describe("a validating client keeps the successful response", () => {
             { id: 2, status },
           ],
         },
-        { "total-pages": 1 },
+        { "total-pages": 1, "total-items": 2 },
       );
       const res = await harness.client.callTool({
         name: "tastytrade_get_live_orders",

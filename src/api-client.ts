@@ -786,24 +786,45 @@ function liveOrderId(row: unknown): string | undefined {
 interface LiveOrderPage {
   rows: unknown[];
   ids: string[];
-  /** Absent when the response has no `pagination` block. */
-  paging?: { totalItems: unknown; totalPages: number };
+  /**
+   * Absent when the response has no `pagination` block. `totalItems` is
+   * absent only when the block has no `total-items` and none was required.
+   */
+  paging?: { totalItems?: number; totalPages: number };
+}
+
+/** A whole number of 0 or more, sent as a number or a numeric string. */
+function wholeCount(raw: unknown): number | undefined {
+  const value =
+    typeof raw === "number" || (typeof raw === "string" && raw.trim() !== "")
+      ? Number(raw)
+      : NaN;
+  return Number.isInteger(value) && value >= 0 ? value : undefined;
+}
+
+/** What is wrong with a pagination count that `wholeCount` refused. */
+function countProblem(name: string, raw: unknown): string {
+  return raw === undefined || raw === null
+    ? `${name} is missing`
+    : `${name} is not a whole number of 0 or more`;
 }
 
 /**
- * Reads one `/orders/live` response. It fails as an upstream_error when there
- * is no items array, when a row has no id, or when a `pagination` block is
- * present but is not an object with a whole `total-pages` of 0 or more.
+ * Reads one `/orders/live` response, `where` naming it in errors. It fails as
+ * an upstream_error when there is no items array, when a row has no id, or
+ * when a `pagination` block is present but is not an object with a whole
+ * `total-pages` of 0 or more and, if one is sent or `requireTotalItems` is
+ * set, a whole `total-items` of 0 or more.
  */
 function readLiveOrderPage(
   response: AxiosResponse,
-  path: string,
-  pageOffset: number,
+  where: string,
+  requireTotalItems: boolean,
 ): LiveOrderPage {
   const rows = envelopeItems(response);
   if (!Array.isArray(rows)) {
     throw liveOrdersUnreadable(
-      `The tastytrade API answered page ${pageOffset} of ${path} without an items array, so the live orders could not be read. No state was changed.`,
+      `The tastytrade API answered ${where} without an items array, so the live orders could not be read. No state was changed.`,
     );
   }
   const ids: string[] = [];
@@ -811,82 +832,99 @@ function readLiveOrderPage(
     const id = liveOrderId(row);
     if (id === undefined) {
       throw liveOrdersUnreadable(
-        `The tastytrade API answered page ${pageOffset} of ${path} with an order that has no id, so orders that moved between pages could not be detected. No partial list is returned and no state was changed.`,
+        `The tastytrade API answered ${where} with an order that has no id, so the list could not be checked for orders that repeat or move. No partial list is returned and no state was changed.`,
       );
     }
     ids.push(id);
   }
   const pagination: unknown = response.data?.pagination;
   if (pagination === undefined || pagination === null) return { rows, ids };
-  const block =
-    typeof pagination === "object" && !Array.isArray(pagination)
-      ? (pagination as Record<string, unknown>)
-      : undefined;
-  const rawPages = block?.["total-pages"];
-  const totalPages =
-    typeof rawPages === "number" ||
-    (typeof rawPages === "string" && rawPages.trim() !== "")
-      ? Number(rawPages)
-      : NaN;
-  if (!block || !Number.isInteger(totalPages) || totalPages < 0) {
+  if (typeof pagination !== "object" || Array.isArray(pagination)) {
     throw liveOrdersUnreadable(
-      `The tastytrade API answered page ${pageOffset} of ${path} with a pagination block whose total-pages is missing or not a whole number, so it cannot be told whether more pages follow. No partial list is returned and no state was changed.`,
+      `The tastytrade API answered ${where} with a pagination block that is not an object, so it cannot be told whether every order came back. No partial list is returned and no state was changed.`,
     );
   }
-  return {
-    rows,
-    ids,
-    paging: { totalItems: block["total-items"], totalPages },
-  };
+  const block = pagination as Record<string, unknown>;
+  const totalItems = wholeCount(block["total-items"]);
+  const totalPages = wholeCount(block["total-pages"]);
+  const problems: string[] = [];
+  if (
+    totalItems === undefined &&
+    (requireTotalItems || block["total-items"] != null)
+  ) {
+    problems.push(countProblem("total-items", block["total-items"]));
+  }
+  if (totalPages === undefined) {
+    problems.push(countProblem("total-pages", block["total-pages"]));
+  }
+  if (problems.length > 0 || totalPages === undefined) {
+    throw liveOrdersUnreadable(
+      `The tastytrade API answered ${where} with a pagination block whose ${problems.join(" and whose ")}, so it cannot be told whether every order came back. No partial list is returned and no state was changed.`,
+    );
+  }
+  return { rows, ids, paging: { totalItems, totalPages } };
+}
+
+/** The first id `ids` holds more than once, or undefined. */
+function repeatedId(ids: string[]): string | undefined {
+  const seen = new Set<string>();
+  for (const id of ids) {
+    if (seen.has(id)) return id;
+    seen.add(id);
+  }
+  return undefined;
 }
 
 /**
  * One full read of a live-orders list: the complete list, a list that moved
- * during the read, or orders that disagree with the totals sent with them.
+ * between two page reads, orders that disagree with the totals sent with them,
+ * or one response that holds the same order twice.
  */
 type LiveOrderPass =
-  { items: unknown[] } | { moved: true } | { contradiction: string };
+  | { items: unknown[] }
+  | { moved: true }
+  | { contradiction: string }
+  | { repeated: string };
 
 /**
- * Why `count` orders read over `pages` pages disagree with `paging`'s
- * `total-items`, or undefined when they agree or no `total-items` was sent.
+ * Why `count` orders, read `where`, disagree with `totalItems`, or undefined
+ * when they agree or no `total-items` was sent.
  */
 function totalItemsContradiction(
-  paging: LiveOrderPage["paging"],
+  totalItems: number | undefined,
   count: number,
-  pages: number,
+  where: string,
 ): string | undefined {
-  const raw = paging?.totalItems;
-  if (raw === undefined || raw === null) return undefined;
-  const totalItems =
-    typeof raw === "number" || (typeof raw === "string" && raw.trim() !== "")
-      ? Number(raw)
-      : NaN;
-  if (totalItems === count) return undefined;
-  const stated = Number.isFinite(totalItems) ? totalItems : "not a number";
-  return `${count} orders came back on ${pages} ${pages === 1 ? "page" : "pages"}, although total-items is ${stated}`;
+  if (totalItems === undefined || totalItems === count) return undefined;
+  return `${count} orders came back ${where}, although total-items is ${totalItems}`;
 }
 
 /**
- * Why `page` disagrees with a `total-pages` of 0 by holding orders, or
- * undefined when it holds none or its total-pages is not 0.
+ * Why `page`, read `where`, disagrees with a `total-pages` of 0 by holding
+ * orders, or undefined when it holds none or its total-pages is not 0.
  */
-function zeroPagesContradiction(page: LiveOrderPage): string | undefined {
+function zeroPagesContradiction(
+  page: LiveOrderPage,
+  where: string,
+): string | undefined {
   if (page.paging?.totalPages !== 0 || page.rows.length === 0) return undefined;
-  return `${page.rows.length} orders came back on page 0, although total-pages is 0`;
+  return `${page.rows.length} orders came back ${where}, although total-pages is 0`;
 }
 
 /**
- * One pass over every page of a paged `/orders/live` list. Offset pages are
- * not a snapshot: an order updated between two page reads can sort onto a
- * page already read, which shows as an id seen twice or as totals that differ
- * from page 0's, and the pass reports the list as moved. An empty page 0 with
- * no `pagination` block is an empty list. Every other page must carry a
- * block, the only documented way to tell whether more pages follow, so a page
- * without one is an upstream_error. The pass ends at the last page the totals
- * name; an empty page before it, orders on a page 0 whose total-pages is 0,
- * or a count of orders that differs from `total-items`, is a contradiction.
- * More than MAX_LIVE_ORDER_PAGES pages is an upstream_error.
+ * One pass over every page of a paged `/orders/live` list. Every page must
+ * carry a `pagination` block with whole `total-items` and `total-pages`; the
+ * API sends both on every page, including an empty list's, and they are the
+ * only way to tell whether more pages follow and whether every order came
+ * back. A page without a block is an upstream_error, except an empty page 0,
+ * which is an empty list. Offset pages are not a snapshot: an order updated
+ * between two page reads can sort onto a page already read, which shows as
+ * an id seen on two pages or as totals that differ from page 0's, and the
+ * pass reports the list as moved. One page holding the same id twice is
+ * reported as repeated. The pass ends at the last page the totals name; an
+ * empty page before it, orders on a page 0 whose total-pages is 0, or a
+ * count of orders that differs from `total-items`, is a contradiction. More
+ * than MAX_LIVE_ORDER_PAGES pages is an upstream_error.
  */
 async function readLiveOrderPagesOnce(
   path: string,
@@ -911,12 +949,16 @@ async function readLiveOrderPagesOnce(
     ) {
       return { moved: true };
     }
+    const repeat = repeatedId(page.ids);
+    if (repeat !== undefined) {
+      return { repeated: `order ${repeat} twice on page ${pageOffset}` };
+    }
     for (const id of page.ids) {
       if (seen.has(id)) return { moved: true };
       seen.add(id);
     }
     items.push(...page.rows);
-    const zeroPages = zeroPagesContradiction(page);
+    const zeroPages = zeroPagesContradiction(page, `on page ${pageOffset}`);
     if (zeroPages) return { contradiction: zeroPages };
     const lastPage = pageOffset + 1 >= paging.totalPages;
     if (!lastPage && page.rows.length === 0) {
@@ -925,10 +967,11 @@ async function readLiveOrderPagesOnce(
       };
     }
     if (lastPage) {
+      const pages = pageOffset + 1;
       const contradiction = totalItemsContradiction(
-        paging,
+        paging.totalItems,
         seen.size,
-        pageOffset + 1,
+        `on ${pages} ${pages === 1 ? "page" : "pages"}`,
       );
       return contradiction ? { contradiction } : { items };
     }
@@ -940,40 +983,51 @@ async function readLiveOrderPagesOnce(
 
 /**
  * Runs `readOnce` until a pass is complete, at most LIVE_ORDER_READ_ATTEMPTS
- * times. When every pass found the same contradiction, the API's totals and
- * rows disagree on their own and the read fails as not retryable. Otherwise
- * the list was moving, and the read fails as retryable, saying whether every
- * pass moved or some found contradictions that differed between passes.
+ * times. When every pass found the same contradiction, or the same order
+ * twice in one response, the API's answer disagrees with itself whenever it
+ * is read, and the read fails as not retryable. When every pass moved, the
+ * list was changing during the read. Otherwise the passes failed in different
+ * ways. Both of those fail as retryable, and the message says what the passes
+ * found.
  */
 async function readLiveOrdersUntilComplete(
   path: string,
   readOnce: () => Promise<LiveOrderPass>,
 ): Promise<unknown[]> {
-  const contradictions: Array<string | undefined> = [];
+  const failures: Array<Exclude<LiveOrderPass, { items: unknown[] }>> = [];
   for (let attempt = 0; attempt < LIVE_ORDER_READ_ATTEMPTS; attempt++) {
     const pass = await readOnce();
     if ("items" in pass) return pass.items;
-    contradictions.push(
-      "contradiction" in pass ? pass.contradiction : undefined,
-    );
+    failures.push(pass);
   }
-  const [contradiction] = contradictions;
-  if (
-    contradiction !== undefined &&
-    contradictions.every((c) => c === contradiction)
-  ) {
+  const reads = LIVE_ORDER_READ_ATTEMPTS;
+  const [first] = failures;
+  const same = (a: object, b: object) =>
+    JSON.stringify(a) === JSON.stringify(b);
+  if (!("moved" in first) && failures.every((f) => same(f, first))) {
     throw liveOrdersUnreadable(
-      `The tastytrade API's totals for ${path} did not match the orders it returned: ${contradiction}, the same on each of ${LIVE_ORDER_READ_ATTEMPTS} reads. No partial list is returned and no state was changed.`,
+      "repeated" in first
+        ? `The tastytrade API listed ${first.repeated}, the same on each of ${reads} reads of ${path}, so it cannot be told which copy is current. No partial list is returned and no state was changed.`
+        : `The tastytrade API's totals for ${path} did not match the orders it returned: ${first.contradiction}, the same on each of ${reads} reads. No partial list is returned and no state was changed.`,
     );
   }
-  const moved = contradictions.filter((c) => c === undefined).length;
-  const what =
-    moved === LIVE_ORDER_READ_ATTEMPTS
-      ? `it changed during each of ${LIVE_ORDER_READ_ATTEMPTS} reads`
-      : `on each of ${LIVE_ORDER_READ_ATTEMPTS} reads it ${moved === 0 ? "" : "either changed between pages or "}returned orders that disagreed with its totals, not the same way each time`;
+  if (failures.every((f) => "moved" in f)) {
+    throw toolError({
+      code: "upstream_error",
+      message: `The live order list at ${path} was changing too fast to read completely: it changed during each of ${reads} reads, so no partial list is returned. No state was changed, so this read can safely be repeated.`,
+      retryable: true,
+    });
+  }
+  const found = [
+    failures.some((f) => "moved" in f) && "changed between pages",
+    failures.some((f) => "contradiction" in f) &&
+      "returned orders that disagreed with the totals sent with them",
+    failures.some((f) => "repeated" in f) &&
+      "returned an order twice in one response",
+  ].filter((what): what is string => what !== false);
   throw toolError({
     code: "upstream_error",
-    message: `The live order list at ${path} was changing too fast to read completely: ${what}, so no partial list is returned. No state was changed, so this read can safely be repeated.`,
+    message: `The live order list at ${path} could not be read completely: each of ${reads} reads ${found.length > 1 ? "either " : ""}${found.join(" or ")}, not the same way each time, so no partial list is returned. No state was changed, so this read can safely be repeated.`,
     retryable: true,
   });
 }
@@ -2141,8 +2195,10 @@ export class TastytradeClient {
   /**
    * Every page of an `/orders/live` list at LIVE_ORDERS_PER_PAGE, concatenated.
    * This is the reconciliation read after an in-doubt write, so it returns the
-   * complete list or an upstream_error, never part of it. A pass that finds
-   * the list moved, or its orders disagreeing with their totals (see
+   * complete list or an upstream_error, never part of it. Every page must
+   * carry `total-items` and `total-pages`, and the orders returned must number
+   * `total-items`. A pass that finds the list moved, its orders disagreeing
+   * with their totals, or a page holding an order twice (see
    * readLiveOrderPagesOnce), starts again from page 0, up to
    * LIVE_ORDER_READ_ATTEMPTS passes (see readLiveOrdersUntilComplete). Every
    * request after the first is billed as upstream call debt.
@@ -2161,7 +2217,7 @@ export class TastytradeClient {
           "page-offset": pageOffset,
         },
       });
-      return readLiveOrderPage(response, path, pageOffset);
+      return readLiveOrderPage(response, `page ${pageOffset} of ${path}`, true);
     };
     return readLiveOrdersUntilComplete(path, () =>
       readLiveOrderPagesOnce(path, fetchPage),
@@ -2172,11 +2228,10 @@ export class TastytradeClient {
    * An `/orders/live` list from an API version that does not page it, read in
    * one request with the caller's params only. A `pagination` block is not
    * expected; one that names more than one page is an upstream_error, since
-   * only page 0 was read. A response holding an id twice is read again, as
-   * the paged read treats it as the list moving. When a block is sent, its
-   * `total-pages` of 0 or `total-items` must agree with the orders returned;
-   * a response where they do not is read again, as the paged read is. Every
-   * request after the first is billed as upstream call debt.
+   * only page 0 was read. When a block is sent, its `total-pages` of 0 or
+   * `total-items` must agree with the orders returned. A response where they
+   * do not, or that holds the same order twice, is read again, as the paged
+   * read is. Every request after the first is billed as upstream call debt.
    */
   private async getUnpagedLiveOrders(
     path: string,
@@ -2186,16 +2241,23 @@ export class TastytradeClient {
     return readLiveOrdersUntilComplete(path, async () => {
       if (requests++ > 0) chargeUpstreamCallDebt();
       const response = await this.client.get(path, { params });
-      const page = readLiveOrderPage(response, path, 0);
+      const page = readLiveOrderPage(response, path, false);
       if (page.paging && page.paging.totalPages > 1) {
         throw liveOrdersUnreadable(
           `The tastytrade API answered ${path} with ${page.paging.totalPages} pages, although API version 20250813, which TASTYTRADE_ACCEPT_VERSION=${acceptVersion()} selects, returns this list in one response. No partial list is returned and no state was changed.`,
         );
       }
-      if (new Set(page.ids).size !== page.ids.length) return { moved: true };
+      const repeat = repeatedId(page.ids);
+      if (repeat !== undefined) {
+        return { repeated: `order ${repeat} twice in one response` };
+      }
       const contradiction =
-        zeroPagesContradiction(page) ??
-        totalItemsContradiction(page.paging, page.ids.length, 1);
+        zeroPagesContradiction(page, "in one response") ??
+        totalItemsContradiction(
+          page.paging?.totalItems,
+          page.ids.length,
+          "in one response",
+        );
       return contradiction ? { contradiction } : { items: page.rows };
     });
   }
