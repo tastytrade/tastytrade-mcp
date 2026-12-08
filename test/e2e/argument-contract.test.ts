@@ -547,8 +547,14 @@ describe("a token presented again after its call was refused before sending", ()
     expect(again?.message).toContain("the order may already have been placed");
   });
 
-  // Retryable, but its code does not say the request never left (a failed
-  // token grant arrives as this), so the token keeps the used wording.
+  // Retryable, but its code does not say the request never left. A token
+  // grant that fails with a 5xx arrives as this, so the token keeps the used
+  // wording. A 4xx (a 429 included) arrives as a non-retryable `auth_failed`,
+  // which sendAfterTokenSpent rethrows before it looks the code up, so that
+  // token stays used too. A grant that gets no reply (the endpoint cannot be
+  // reached, or a local timeout or size bound ends it) fails as `network`
+  // instead, and that token is recorded as refused, because the order request
+  // waits for the grant and never left.
   it("still says the order may have been placed, after a retryable upstream_error", async () => {
     const submit = () => {
       throw toolError({
