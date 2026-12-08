@@ -299,6 +299,29 @@ describe("live orders read while the list moves", () => {
     expect(offsets(seen)).toEqual([0, 1, 0, 1, 0, 1]);
   });
 
+  it("is retryable when the same order repeats on the same pages but total-items differs between reads", async () => {
+    // Order 1 is on pages 0 and 1 and the ids are identical every read; only
+    // total-items changes from one read to the next (3, 4, 5), so the list did
+    // change between reads.
+    let request = 0;
+    const { client, seen } = recordingClient((config) => {
+      const read = Math.floor(request++ / 2);
+      return {
+        data: {
+          items:
+            params(config)["page-offset"] === 0
+              ? [{ id: 1 }, { id: 2 }]
+              : [{ id: 1 }],
+        },
+        pagination: { "total-items": 3 + read, "total-pages": 2 },
+      };
+    });
+    const err = await errorOf(client.getLiveOrders(ACCOUNT));
+    expect(err.retryable).toBe(true);
+    expect(err.message).toMatch(/it changed during each of 3 reads/);
+    expect(offsets(seen)).toEqual([0, 1, 0, 1, 0, 1]);
+  });
+
   it("starts again when page 1 of a paginated list comes back as page 0's rows", async () => {
     // X and Y sort to the top and C and D leave after page 0 is read, so the
     // totals hold and page 1 repeats page 0.
