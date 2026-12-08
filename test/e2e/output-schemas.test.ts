@@ -391,9 +391,12 @@ const RECORDED = readdirSync(PAYLOAD_DIR)
   .map((f) => f.slice(0, -5))
   .sort();
 
-const LIVE_ORDER_TOOLS = new Set([
+const PAGED_ORDER_TOOLS = new Set([
   "tastytrade_get_live_orders",
   "tastytrade_get_customer_live_orders",
+  "tastytrade_get_orders",
+  "tastytrade_search_orders",
+  "tastytrade_search_customer_orders",
 ]);
 
 describe("recorded sandbox payloads satisfy the advertised outputSchema", () => {
@@ -404,11 +407,11 @@ describe("recorded sandbox payloads satisfy the advertised outputSchema", () => 
 
   it.each(RECORDED)("%s", async (tool) => {
     const payload = loadFixture(tool);
-    // The live-order reads accept a page only through its pagination block,
-    // whose total-items must count the orders returned.
+    // The live-order reads and the order searches accept a page only through
+    // its pagination block, whose total-items must count the orders returned.
     const harness = await armedClient(
       payload,
-      LIVE_ORDER_TOOLS.has(tool)
+      PAGED_ORDER_TOOLS.has(tool)
         ? {
             "total-pages": 1,
             "total-items": (payload as { items: unknown[] }).items.length,
@@ -2402,6 +2405,20 @@ describe("`additionalProperties: false` is set only on a wrapper we build", () =
       ].map((tool) => [
         tool,
         "A gated order route: the server-owned wrapper is closed, the broker's payload under `upstream` is not.",
+      ]),
+    ),
+    // The paged order lists: the API client builds `{ items, complete,
+    // total_items, … }` from the rows and the pagination block, so the root is
+    // ours. The broker's orders are the elements of `items`, which stay open.
+    ...Object.fromEntries(
+      [
+        "tastytrade_search_orders",
+        "tastytrade_get_orders",
+        "tastytrade_search_customer_orders",
+        "tastytrade_get_complex_orders",
+      ].map((tool) => [
+        tool,
+        "A paged order list: the server-built completeness wrapper is closed, each order under `items` is not.",
       ]),
     ),
   };

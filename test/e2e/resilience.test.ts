@@ -2757,8 +2757,9 @@ describe("the two unknown-outcome wordings are assigned from the real endpoint s
     (endpoint) => {
       // An order missing from one read is not proof that it was never accepted:
       // the read may be one page of several, or come before the broker finished
-      // accepting it. tastytrade_get_live_orders reads every page itself, but
-      // tastytrade_search_orders, which the advice also names, returns one page.
+      // accepting it. tastytrade_get_live_orders and tastytrade_search_orders
+      // read every page themselves, but a search asked for one page with
+      // page_offset or per_page returns only that page.
       const hint = inDoubtEnvelope("POST", endpoint).hint ?? "";
       const sentences = hint.split(/(?<=\.)\s+/);
 

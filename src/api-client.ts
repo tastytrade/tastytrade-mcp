@@ -25,11 +25,20 @@ import {
   toolError,
 } from "./safety/errors.js";
 import {
+  DEFAULT_NODE_BUDGET,
   MAX_REQUEST_PATH_CHARS,
   MAX_UPSTREAM_BODY_TEXT_CHARS,
   boundedText,
 } from "./safety/bounded-text.js";
 import { chargeUpstreamCallDebt } from "./safety/rate-limit.js";
+import {
+  COMPLEX_ORDERS_CAP_HINT,
+  DEFAULT_MAX_RESULT_BYTES,
+  MAX_RESULT_BYTES_ENV_VAR,
+  ORDER_SEARCH_CAP_HINT,
+  READ_REFUSAL_LEAD,
+  compactJsonBytes,
+} from "./mcp-server/result-cap.js";
 
 /**
  * Today's date as YYYYMMDD in UTC. Used as the default Accept-Version so
@@ -93,6 +102,20 @@ export interface TastytradeClientOptions {
    * reach, so stubbing the token is what keeps a test fully offline.
    */
   tokenProvider?: AccessTokenProvider;
+  /**
+   * The most one tool result may carry. A full order-list read is measured
+   * against it as its pages arrive, and refused once it cannot fit. The server
+   * passes the limit it applies; without one, the defaults apply.
+   */
+  resultLimit?: ResultLimit;
+}
+
+/** The most one tool result may carry, counted as the server counts it. */
+export interface ResultLimit {
+  /** UTF-8 bytes of compact JSON: TASTYTRADE_MAX_RESULT_BYTES. */
+  bytes: number;
+  /** JSON values, one for each value, keys not counted: the node budget. */
+  nodes: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -755,25 +778,26 @@ export function withDefaultOrderSearchStart(
 }
 
 /**
- * Largest `per-page` order-api accepts on both `/orders/live` endpoints; 201
+ * Largest `per-page` order-api accepts on every paged order list (both
+ * `/orders/live` endpoints, both order searches and `/complex-orders`); 201
  * or more is a 400.
  */
-const LIVE_ORDERS_PER_PAGE = 200;
+const ORDERS_PER_PAGE = 200;
 
-/** Most `/orders/live` pages read; a page 0 naming more is refused. */
-const MAX_LIVE_ORDER_PAGES = 50;
+/** Most pages one order-list read reads; a page 0 naming more is refused. */
+const MAX_ORDER_PAGES = 50;
 
 /**
- * Most orders one live-orders read returns: 10,000, MAX_LIVE_ORDER_PAGES full
- * pages. The paged read refuses a page holding more than LIVE_ORDERS_PER_PAGE
+ * Most orders one order-list read returns: 10,000, MAX_ORDER_PAGES full
+ * pages. The paged read refuses a page holding more than ORDERS_PER_PAGE
  * orders, and a page 0 whose total-pages or total-items is over the bound,
  * so a pass holds at most this many orders plus the one response it refuses.
- * Before 20261012 the customer endpoint returns every order in one response,
- * with no cap in the release notes; that read refuses a response holding
- * more than this, or a total-items over it, so the list has one ceiling
- * whichever version is selected.
+ * Before 20261012 the customer live endpoint returns every order in one
+ * response, with no cap in the release notes; that read refuses a response
+ * holding more than this, or a total-items over it, so the list has one
+ * ceiling whichever version is selected.
  */
-const MAX_LIVE_ORDERS = MAX_LIVE_ORDER_PAGES * LIVE_ORDERS_PER_PAGE;
+const MAX_ORDERS_READ = MAX_ORDER_PAGES * ORDERS_PER_PAGE;
 
 /** Full reads of a live-orders list tried before reporting it as moving. */
 const LIVE_ORDER_READ_ATTEMPTS = 3;
@@ -787,16 +811,184 @@ const CUSTOMER_LIVE_ORDERS_PAGED_FROM = "20261012";
 
 /** Sent with every live-orders error that a repeat of the same read won't fix. */
 const LIVE_ORDERS_INCOMPLETE_HINT =
-  "Repeating this read will not help. To check for a particular order, search instead: tastytrade_search_orders for one account or tastytrade_search_customer_orders across accounts, with a start_date on or before the day the order was placed, reading every page with page_offset.";
+  "Repeating this read will not help. To check for a particular order, search instead: tastytrade_search_orders for one account or tastytrade_search_customer_orders across accounts, with a start_date on or before the day the order was placed, and no page_offset or per_page: the search then reads every page and returns all of them or an error.";
 
-function liveOrdersUnreadable(message: string) {
+/** Sent with every order-search error that a repeat of the same read won't fix. */
+const SEARCH_INCOMPLETE_HINT =
+  "Repeating this read will not help. Narrow the search so fewer orders match (a later start_date, an earlier end_date, a status or an underlying_symbol), or read it one page at a time with page_offset and per_page; each page says how many orders match in total and whether it is the whole result.";
+
+/** Sent with every complex-order list error that a repeat won't fix. */
+const COMPLEX_INCOMPLETE_HINT =
+  "Repeating this read will not help. Read tastytrade_get_complex_orders one page at a time with page_offset and per_page, or read a strategy you can name with tastytrade_get_complex_order.";
+
+/** What to read instead of today's complex orders, when they can't be read. */
+const LIVE_COMPLEX_INSTEAD =
+  "To check a complex order whose id you know, read it with tastytrade_get_complex_order; otherwise read tastytrade_get_complex_orders one page at a time with page_offset and per_page.";
+
+/** Sent with every error reading today's complex orders that a repeat won't fix. */
+const LIVE_COMPLEX_INCOMPLETE_HINT = `Repeating this read will not help. ${LIVE_COMPLEX_INSTEAD}`;
+
+/** Sent when one page asked for is too large for one tool result. */
+const PAGE_TOO_LARGE_HINT = `${READ_REFUSAL_LEAD} Ask for less: a smaller per_page.`;
+
+/** What an order-list read calls its orders and its list in errors. */
+interface OrderListKind {
+  orders: string;
+  list: string;
+  hint: string;
+  /** The hint for a list too large for one tool result. */
+  tooLarge: string;
+  /**
+   * The result a read of the whole list returns, with no orders in it: the
+   * bare array for the live reads, the object with its totals for the rest.
+   * The orders read are measured inside it.
+   */
+  shell: (totalItems: number) => unknown;
+}
+
+const bareList = () => [];
+const listWithTotals = (totalItems: number) => ({
+  items: [],
+  complete: true,
+  total_items: totalItems,
+});
+
+const LIVE_ORDER_LIST: OrderListKind = {
+  orders: "live orders",
+  list: "live order list",
+  hint: LIVE_ORDERS_INCOMPLETE_HINT,
+  tooLarge: `${READ_REFUSAL_LEAD} To check for a particular order, search instead: tastytrade_search_orders for one account or tastytrade_search_customer_orders across accounts, with a start_date on or before the day the order was placed and a status or underlying_symbol that narrows it, and no page_offset or per_page.`,
+  shell: bareList,
+};
+
+const SEARCHED_ORDER_LIST: OrderListKind = {
+  orders: "orders",
+  list: "order list",
+  hint: SEARCH_INCOMPLETE_HINT,
+  tooLarge: `${READ_REFUSAL_LEAD} ${ORDER_SEARCH_CAP_HINT}`,
+  shell: listWithTotals,
+};
+
+const COMPLEX_ORDER_LIST: OrderListKind = {
+  orders: "complex orders",
+  list: "complex order list",
+  hint: COMPLEX_INCOMPLETE_HINT,
+  tooLarge: `${READ_REFUSAL_LEAD} ${COMPLEX_ORDERS_CAP_HINT}`,
+  shell: listWithTotals,
+};
+
+const LIVE_COMPLEX_ORDER_LIST: OrderListKind = {
+  orders: "complex orders",
+  list: "complex order list",
+  hint: LIVE_COMPLEX_INCOMPLETE_HINT,
+  tooLarge: `${READ_REFUSAL_LEAD} ${LIVE_COMPLEX_INSTEAD}`,
+  shell: bareList,
+};
+
+function orderListUnreadable(kind: OrderListKind, message: string) {
   return toolError({
     code: "upstream_error",
     message,
     retryable: false,
-    hint: LIVE_ORDERS_INCOMPLETE_HINT,
+    hint: kind.hint,
   });
 }
+
+/** An order list, or one page of it, that cannot fit in one tool result. */
+function orderListTooLarge(hint: string, message: string) {
+  return toolError({
+    code: "result_too_large",
+    message,
+    retryable: false,
+    hint,
+  });
+}
+
+const withSeparators = (n: number): string => n.toLocaleString("en-US");
+
+/**
+ * How many JSON values `value` holds, as the result's node budget counts
+ * them: one for each value, objects and arrays included, keys not counted.
+ * Branches past that walk's depth bound are counted in full, so this never
+ * counts fewer than it does.
+ */
+function jsonValueCount(value: unknown): number {
+  let count = 0;
+  const stack: unknown[] = [value];
+  while (stack.length > 0) {
+    const node = stack.pop();
+    count++;
+    if (node !== null && typeof node === "object") {
+      for (const child of Object.values(node)) stack.push(child);
+    }
+  }
+  return count;
+}
+
+/** `values` JSON values, said against the node budget in `limit`. */
+function valuesOver(values: number, limit: ResultLimit): string {
+  return `${withSeparators(values)} JSON values, over the ${withSeparators(limit.nodes)} one tool result can carry`;
+}
+
+/**
+ * Why a result of `bytes` bytes and `values` JSON values is over `limit`, or
+ * undefined when it fits.
+ */
+function overLimit(
+  bytes: number,
+  values: number,
+  limit: ResultLimit,
+): string | undefined {
+  if (bytes > limit.bytes) {
+    return `${withSeparators(bytes)} bytes as compact JSON, over the ${withSeparators(limit.bytes)}-byte limit for one tool result set by ${MAX_RESULT_BYTES_ENV_VAR}`;
+  }
+  return values > limit.nodes ? valuesOver(values, limit) : undefined;
+}
+
+/**
+ * The size of a whole-list result (`kind.shell` holding the orders) as its
+ * orders arrive: compact-JSON bytes as the result limit counts them, and JSON
+ * values as the node budget counts them. The function it returns takes each
+ * page's orders and refuses, as result_too_large, once the orders read so far
+ * already make a result over `limit`, so no further page is read.
+ */
+function fullReadSize(path: string, kind: OrderListKind, limit: ResultLimit) {
+  let count = 0;
+  let rowBytes = 0;
+  let rowValues = 0;
+  return (rows: unknown[], totalItems: number, read: number, pages: number) => {
+    for (const row of rows) {
+      rowBytes += compactJsonBytes(row);
+      rowValues += jsonValueCount(row);
+    }
+    count += rows.length;
+    const shell = kind.shell(totalItems);
+    // Rows are joined by one comma each inside the shell's array.
+    const bytes = compactJsonBytes(shell) + rowBytes + Math.max(0, count - 1);
+    const over = overLimit(bytes, jsonValueCount(shell) + rowValues, limit);
+    if (over === undefined) return;
+    const where = read === 1 ? "page 0" : `pages 0 to ${read - 1}`;
+    throw orderListTooLarge(
+      kind.tooLarge,
+      `${path} has ${totalItems} ${kind.orders} on ${pages} ${pages === 1 ? "page" : "pages"}, and a result holding the ${count} on ${where} already comes to ${over}. ${read < pages ? "The remaining pages were not read, and no" : "No"} partial list is returned. No state was changed.`,
+    );
+  };
+}
+
+/**
+ * What one order-list read returns: every order (`complete` true), or the one
+ * page asked for, with the totals the API sent and whether that page is the
+ * whole result.
+ */
+export type OrderListRead = {
+  items: unknown[];
+  complete: boolean;
+  total_items: number;
+  page_offset?: number;
+  per_page?: number;
+  total_pages?: number;
+  next_page_offset?: number | null;
+};
 
 /** An order row's id as a string, or undefined when it has no usable one. */
 function liveOrderId(row: unknown): string | undefined {
@@ -807,15 +999,21 @@ function liveOrderId(row: unknown): string | undefined {
   return undefined;
 }
 
-/** One `/orders/live` response: its rows, their ids, and its page totals. */
+/** One order-list response: its rows, their ids, and its page totals. */
 interface LiveOrderPage {
   rows: unknown[];
   ids: string[];
   /**
    * Absent when the response has no `pagination` block. `totalItems` is
    * absent only when the block has no `total-items` and none was required.
+   * `perPage` and `pageOffset` are the block's own, when whole numbers.
    */
-  paging?: { totalItems?: number; totalPages: number };
+  paging?: {
+    totalItems?: number;
+    totalPages: number;
+    perPage?: number;
+    pageOffset?: number;
+  };
 }
 
 /**
@@ -828,6 +1026,12 @@ function wholeCount(raw: unknown): number | undefined {
     : undefined;
 }
 
+/** A page size: a whole number of 1 or more, else undefined. */
+function pageSize(raw: unknown): number | undefined {
+  const size = wholeCount(raw);
+  return size === 0 ? undefined : size;
+}
+
 /** What is wrong with a pagination count that `wholeCount` refused. */
 function countProblem(name: string, raw: unknown): string {
   return raw === undefined || raw === null
@@ -836,28 +1040,31 @@ function countProblem(name: string, raw: unknown): string {
 }
 
 /**
- * Reads one `/orders/live` response, `where` naming it in errors. It fails as
+ * Reads one order-list response, `where` naming it in errors. It fails as
  * an upstream_error when there is no items array, when a row has no id, or
  * when a `pagination` block is present but is not an object with a whole
  * `total-pages` of 0 or more and, if one is sent or `requireTotalItems` is
  * set, a whole `total-items` of 0 or more.
  */
-function readLiveOrderPage(
+function readOrderPage(
   response: AxiosResponse,
   where: string,
   requireTotalItems: boolean,
+  kind: OrderListKind,
 ): LiveOrderPage {
   const rows = envelopeItems(response);
   if (!Array.isArray(rows)) {
-    throw liveOrdersUnreadable(
-      `The tastytrade API answered ${where} without an items array, so the live orders could not be read. No state was changed.`,
+    throw orderListUnreadable(
+      kind,
+      `The tastytrade API answered ${where} without an items array, so the ${kind.orders} could not be read. No state was changed.`,
     );
   }
   const ids: string[] = [];
   for (const row of rows) {
     const id = liveOrderId(row);
     if (id === undefined) {
-      throw liveOrdersUnreadable(
+      throw orderListUnreadable(
+        kind,
         `The tastytrade API answered ${where} with an order that has no id, so the list could not be checked for orders that repeat or move. No partial list is returned and no state was changed.`,
       );
     }
@@ -866,7 +1073,8 @@ function readLiveOrderPage(
   const pagination: unknown = response.data?.pagination;
   if (pagination === undefined || pagination === null) return { rows, ids };
   if (typeof pagination !== "object" || Array.isArray(pagination)) {
-    throw liveOrdersUnreadable(
+    throw orderListUnreadable(
+      kind,
       `The tastytrade API answered ${where} with a pagination block that is not an object, so it cannot be told whether every order came back. No partial list is returned and no state was changed.`,
     );
   }
@@ -884,11 +1092,46 @@ function readLiveOrderPage(
     problems.push(countProblem("total-pages", block["total-pages"]));
   }
   if (problems.length > 0 || totalPages === undefined) {
-    throw liveOrdersUnreadable(
+    throw orderListUnreadable(
+      kind,
       `The tastytrade API answered ${where} with a pagination block whose ${problems.join(" and whose ")}, so it cannot be told whether every order came back. No partial list is returned and no state was changed.`,
     );
   }
-  return { rows, ids, paging: { totalItems, totalPages } };
+  return {
+    rows,
+    ids,
+    paging: {
+      totalItems,
+      totalPages,
+      perPage: pageSize(block["per-page"]),
+      pageOffset: wholeCount(block["page-offset"]),
+    },
+  };
+}
+
+/** The refusal for page `pageOffset` of `path` answered with no pagination block. */
+function noPaginationBlock(
+  kind: OrderListKind,
+  pageOffset: unknown,
+  path: string,
+) {
+  return orderListUnreadable(
+    kind,
+    `The tastytrade API answered page ${pageOffset} of ${path} without a pagination block, so it cannot be told whether more pages follow. No partial list is returned and no state was changed.`,
+  );
+}
+
+/** The refusal for page `pageOffset` of `path` holding `count` orders, too many. */
+function overfullPage(
+  kind: OrderListKind,
+  pageOffset: unknown,
+  path: string,
+  count: number,
+) {
+  return orderListUnreadable(
+    kind,
+    `The tastytrade API answered page ${pageOffset} of ${path} with ${count} orders, more than the ${ORDERS_PER_PAGE} per page this server asked for. No partial list is returned and no state was changed.`,
+  );
 }
 
 /** The first id `ids` holds more than once, or undefined. */
@@ -940,14 +1183,14 @@ function zeroPagesContradiction(
 }
 
 /**
- * One pass over every page of a paged `/orders/live` list. Every page must
+ * One pass over every page of a paged order list. Every page must
  * carry a `pagination` block with whole `total-items` and `total-pages`; the
  * API sends both on every page, including an empty list's, and they are the
  * only way to tell whether more pages follow and whether every order came
  * back. A page without a block is an upstream_error, an empty page 0
- * included, and so is a page holding more than LIVE_ORDERS_PER_PAGE orders
- * or a page 0 whose total-pages is over MAX_LIVE_ORDER_PAGES or whose
- * total-items is over MAX_LIVE_ORDERS, each refused before the next page is
+ * included, and so is a page holding more than ORDERS_PER_PAGE orders
+ * or a page 0 whose total-pages is over MAX_ORDER_PAGES or whose
+ * total-items is over MAX_ORDERS_READ, each refused before the next page is
  * requested and without a second pass. Offset pages are not a snapshot: an
  * order updated between two page reads can sort onto a page already read,
  * which shows as an id seen on two pages or as totals that differ from page
@@ -955,39 +1198,41 @@ function zeroPagesContradiction(
  * twice is reported as repeated. The pass ends at the last page the totals
  * name; an empty page before it, orders on a page 0 whose total-pages is 0,
  * or a count of orders that differs from `total-items`, is a contradiction.
+ * Each page that agrees with page 0's totals is measured against `limit`
+ * (see fullReadSize), and a pass whose orders already make a result over it
+ * is refused as result_too_large before the next page is requested.
  */
-async function readLiveOrderPagesOnce(
+async function readOrderPagesOnce(
   path: string,
   fetchPage: (pageOffset: number) => Promise<LiveOrderPage>,
+  kind: OrderListKind,
+  limit: ResultLimit,
 ): Promise<LiveOrderPass> {
   const items: unknown[] = [];
   const seenOn = new Map<string, number>();
   const pages: unknown[] = [];
+  const measure = fullReadSize(path, kind, limit);
   let first: LiveOrderPage["paging"];
-  for (let pageOffset = 0; pageOffset < MAX_LIVE_ORDER_PAGES; pageOffset++) {
+  for (let pageOffset = 0; pageOffset < MAX_ORDER_PAGES; pageOffset++) {
     const page = await fetchPage(pageOffset);
     const paging = page.paging;
-    if (!paging) {
-      throw liveOrdersUnreadable(
-        `The tastytrade API answered page ${pageOffset} of ${path} without a pagination block, so it cannot be told whether more pages follow. No partial list is returned and no state was changed.`,
-      );
-    }
-    if (page.rows.length > LIVE_ORDERS_PER_PAGE) {
-      throw liveOrdersUnreadable(
-        `The tastytrade API answered page ${pageOffset} of ${path} with ${page.rows.length} orders, more than the ${LIVE_ORDERS_PER_PAGE} per page this server asked for. No partial list is returned and no state was changed.`,
-      );
+    if (!paging) throw noPaginationBlock(kind, pageOffset, path);
+    if (page.rows.length > ORDERS_PER_PAGE) {
+      throw overfullPage(kind, pageOffset, path, page.rows.length);
     }
     pages.push([page.ids, paging.totalItems, paging.totalPages]);
     const moved = (what: string): LiveOrderPass => ({ moved: what, pages });
     if (!first) {
-      if (paging.totalPages > MAX_LIVE_ORDER_PAGES) {
-        throw liveOrdersUnreadable(
-          `${path} has ${paging.totalPages} pages of live orders, more than the ${MAX_LIVE_ORDER_PAGES} this server reads; refusing to return a partial list. No state was changed.`,
+      if (paging.totalPages > MAX_ORDER_PAGES) {
+        throw orderListUnreadable(
+          kind,
+          `${path} has ${paging.totalPages} pages of ${kind.orders}, more than the ${MAX_ORDER_PAGES} this server reads; refusing to return a partial list. No state was changed.`,
         );
       }
-      if ((paging.totalItems ?? 0) > MAX_LIVE_ORDERS) {
-        throw liveOrdersUnreadable(
-          `${path} has ${paging.totalItems} live orders, more than the ${MAX_LIVE_ORDERS} this server reads; refusing to return a partial list. No state was changed.`,
+      if ((paging.totalItems ?? 0) > MAX_ORDERS_READ) {
+        throw orderListUnreadable(
+          kind,
+          `${path} has ${paging.totalItems} ${kind.orders}, more than the ${MAX_ORDERS_READ} this server reads; refusing to return a partial list. No state was changed.`,
         );
       }
       first = paging;
@@ -999,6 +1244,12 @@ async function readLiveOrderPagesOnce(
         `page ${pageOffset} came with total-items ${paging.totalItems} and total-pages ${paging.totalPages}, but page 0 with total-items ${first.totalItems} and total-pages ${first.totalPages}`,
       );
     }
+    measure(
+      page.rows,
+      paging.totalItems ?? 0,
+      pageOffset + 1,
+      paging.totalPages,
+    );
     const repeat = repeatedId(page.ids);
     if (repeat !== undefined) {
       return { repeated: `order ${repeat} twice on page ${pageOffset}` };
@@ -1031,8 +1282,9 @@ async function readLiveOrderPagesOnce(
       return contradiction ? { contradiction } : { items };
     }
   }
-  throw liveOrdersUnreadable(
-    `${path} has more than ${MAX_LIVE_ORDER_PAGES} pages of live orders; refusing to return a partial list. No state was changed.`,
+  throw orderListUnreadable(
+    kind,
+    `${path} has more than ${MAX_ORDER_PAGES} pages of ${kind.orders}; refusing to return a partial list. No state was changed.`,
   );
 }
 
@@ -1046,9 +1298,10 @@ async function readLiveOrderPagesOnce(
  * Otherwise the passes failed in different ways. Both of those fail as
  * retryable, and the message says what the passes found.
  */
-async function readLiveOrdersUntilComplete(
+async function readOrdersUntilComplete(
   path: string,
   readOnce: () => Promise<LiveOrderPass>,
+  kind: OrderListKind,
 ): Promise<unknown[]> {
   const failures: Array<Exclude<LiveOrderPass, { items: unknown[] }>> = [];
   for (let attempt = 0; attempt < LIVE_ORDER_READ_ATTEMPTS; attempt++) {
@@ -1061,7 +1314,8 @@ async function readLiveOrdersUntilComplete(
   const same = (a: object, b: object) =>
     JSON.stringify(a) === JSON.stringify(b);
   if (failures.every((f) => same(f, first))) {
-    throw liveOrdersUnreadable(
+    throw orderListUnreadable(
+      kind,
       "repeated" in first
         ? `The tastytrade API listed ${first.repeated}, the same on each of ${reads} reads of ${path}, so it cannot be told which copy is current. No partial list is returned and no state was changed.`
         : "moved" in first
@@ -1072,7 +1326,7 @@ async function readLiveOrdersUntilComplete(
   if (failures.every((f) => "moved" in f)) {
     throw toolError({
       code: "upstream_error",
-      message: `The live order list at ${path} was changing too fast to read completely: it changed during each of ${reads} reads, so no partial list is returned. No state was changed, so this read can safely be repeated.`,
+      message: `The ${kind.list} at ${path} was changing too fast to read completely: it changed during each of ${reads} reads, so no partial list is returned. No state was changed, so this read can safely be repeated.`,
       retryable: true,
     });
   }
@@ -1085,7 +1339,7 @@ async function readLiveOrdersUntilComplete(
   ].filter((what): what is string => what !== false);
   throw toolError({
     code: "upstream_error",
-    message: `The live order list at ${path} could not be read completely: each of ${reads} reads ${found.length > 1 ? "either " : ""}${found.join(" or ")}, not the same way each time, so no partial list is returned. No state was changed, so this read can safely be repeated.`,
+    message: `The ${kind.list} at ${path} could not be read completely: each of ${reads} reads ${found.length > 1 ? "either " : ""}${found.join(" or ")}, not the same way each time, so no partial list is returned. No state was changed, so this read can safely be repeated.`,
     retryable: true,
   });
 }
@@ -1621,6 +1875,7 @@ export class TastytradeClient {
   private config: TastytradeConfig;
   private oauthClient?: TastytradeOAuthClient;
   private tokenProvider?: AccessTokenProvider;
+  private resultLimit: ResultLimit;
 
   constructor(config: TastytradeConfig, options: TastytradeClientOptions = {}) {
     this.config = config;
@@ -1637,6 +1892,10 @@ export class TastytradeClient {
       config.sessionToken,
     );
     this.tokenProvider = options.tokenProvider;
+    this.resultLimit = options.resultLimit ?? {
+      bytes: DEFAULT_MAX_RESULT_BYTES,
+      nodes: DEFAULT_NODE_BUDGET,
+    };
     // Per api-overview.md, every request MUST carry a User-Agent in
     // <product>/<version> form or it will be rejected. Env-overridable.
     const userAgent = process.env.TASTYTRADE_USER_AGENT ?? DEFAULT_USER_AGENT;
@@ -2167,16 +2426,19 @@ export class TastytradeClient {
    * Search account orders, per the openapi spec.
    * `params` keys are kebab-case to match the API; the dispatcher does the
    * snake→kebab translation. `status` is an array serialized as repeated
-   * `status[]=…` per docs.
+   * `status[]=…` per docs. Reads every page unless `page-offset` or
+   * `per-page` is given (see readOrderList). The default start is worked out
+   * once, so every page searches the same window.
    */
-  async searchOrders(accountNumber: string, params?: Record<string, unknown>) {
-    const response = await this.client.get(
+  async searchOrders(
+    accountNumber: string,
+    params?: Record<string, unknown>,
+  ): Promise<OrderListRead> {
+    return this.readOrderList(
       apiPath(["/accounts/", seg("account_number", accountNumber), "/orders"]),
-      {
-        params: withDefaultOrderSearchStart(params),
-      },
+      withDefaultOrderSearchStart(params),
+      SEARCHED_ORDER_LIST,
     );
-    return envelopeItemsOrBody(response);
   }
 
   /** Backward-compat thin wrapper. Same endpoint as searchOrders. */
@@ -2187,19 +2449,17 @@ export class TastytradeClient {
   /**
    * Customer-level order search — same query shape as
    * account search plus `account-numbers[]` to scope across multiple
-   * accounts owned by the customer.
+   * accounts owned by the customer. Pages as searchOrders does.
    */
   async searchCustomerOrders(
     customerId: string,
     params?: Record<string, unknown>,
-  ) {
-    const response = await this.client.get(
+  ): Promise<OrderListRead> {
+    return this.readOrderList(
       apiPath(["/customers/", seg("customer_id", customerId), "/orders"]),
-      {
-        params: withDefaultOrderSearchStart(params),
-      },
+      withDefaultOrderSearchStart(params),
+      SEARCHED_ORDER_LIST,
     );
-    return envelopeItemsOrBody(response);
   }
 
   /**
@@ -2222,9 +2482,14 @@ export class TastytradeClient {
       "/orders/live",
     ]);
     if (acceptVersion() < CUSTOMER_LIVE_ORDERS_PAGED_FROM) {
-      return this.getUnpagedLiveOrders(path, params ?? {});
+      return this.getUnpagedOrders(
+        path,
+        params ?? {},
+        LIVE_ORDER_LIST,
+        `although API version 20250813, which TASTYTRADE_ACCEPT_VERSION=${acceptVersion()} selects, returns this list in one response`,
+      );
     }
-    return this.getAllLiveOrderPages(path, params ?? {});
+    return this.getAllOrderPages(path, params ?? {}, LIVE_ORDER_LIST);
   }
 
   async getOrder(accountNumber: string, orderId: string) {
@@ -2240,31 +2505,35 @@ export class TastytradeClient {
   }
 
   async getLiveOrders(accountNumber: string) {
-    return this.getAllLiveOrderPages(
+    return this.getAllOrderPages(
       apiPath([
         "/accounts/",
         seg("account_number", accountNumber),
         "/orders/live",
       ]),
       {},
+      LIVE_ORDER_LIST,
     );
   }
 
   /**
-   * Every page of an `/orders/live` list at LIVE_ORDERS_PER_PAGE, concatenated.
-   * This is the reconciliation read after an in-doubt write, so it returns the
-   * complete list or an upstream_error, never part of it. Every page must
-   * carry `total-items` and `total-pages` and hold no more than the per-page
-   * asked for, the orders returned must number `total-items`, and the list
-   * is at most MAX_LIVE_ORDERS long. A pass that finds the list moved, its
-   * orders disagreeing with their totals, or a page holding an order twice
-   * (see readLiveOrderPagesOnce), starts again from page 0, up to
-   * LIVE_ORDER_READ_ATTEMPTS passes (see readLiveOrdersUntilComplete). Every
-   * request after the first is billed as upstream call debt.
+   * Every page of a paged order list at ORDERS_PER_PAGE, concatenated. It
+   * backs the reconciliation read after an in-doubt write and every order
+   * search, so it returns the complete list or an upstream_error, never part
+   * of it. Every page must carry `total-items` and `total-pages` and hold no
+   * more than the per-page asked for, the orders returned must number
+   * `total-items`, and the list is at most MAX_ORDERS_READ long. A pass that
+   * finds the list moved, its orders disagreeing with their totals, or a page
+   * holding an order twice (see readOrderPagesOnce), starts again from page 0,
+   * up to LIVE_ORDER_READ_ATTEMPTS passes (see readOrdersUntilComplete).
+   * The pages are also read against the result limit, and refused as
+   * result_too_large as soon as the orders read cannot fit in one tool
+   * result. Every request after the first is billed as upstream call debt.
    */
-  private async getAllLiveOrderPages(
+  private async getAllOrderPages(
     path: string,
     params: Record<string, unknown>,
+    kind: OrderListKind,
   ): Promise<unknown[]> {
     let requests = 0;
     const fetchPage = async (pageOffset: number) => {
@@ -2272,65 +2541,167 @@ export class TastytradeClient {
       const response = await this.client.get(path, {
         params: {
           ...params,
-          "per-page": LIVE_ORDERS_PER_PAGE,
+          "per-page": ORDERS_PER_PAGE,
           "page-offset": pageOffset,
         },
       });
-      return readLiveOrderPage(response, `page ${pageOffset} of ${path}`, true);
+      return readOrderPage(
+        response,
+        `page ${pageOffset} of ${path}`,
+        true,
+        kind,
+      );
     };
-    return readLiveOrdersUntilComplete(path, () =>
-      readLiveOrderPagesOnce(path, fetchPage),
+    return readOrdersUntilComplete(
+      path,
+      () => readOrderPagesOnce(path, fetchPage, kind, this.resultLimit),
+      kind,
     );
   }
 
   /**
-   * An `/orders/live` list from an API version that does not page it, read in
-   * one request with the caller's params only. A `pagination` block is not
-   * expected; one that names more than one page is an upstream_error, since
-   * only page 0 was read. So is a response holding more than MAX_LIVE_ORDERS
-   * orders or naming a `total-items` over it, the most the paged read
-   * returns. When a block is sent, its `total-pages` of 0 or `total-items`
-   * must agree with the orders returned. A response where they do not, or
-   * that holds the same order twice, is read again, as the paged read is.
-   * Every request after the first is billed as upstream call debt.
+   * An order list read whole, or the one page the caller asked for.
+   *
+   * A null or undefined `page-offset` or `per-page` counts as absent. With
+   * neither, every page is read (getAllOrderPages): the complete list or an
+   * upstream_error. With either, one request goes out with the params as
+   * given, and the result is that page with the totals its pagination block
+   * carries. `complete` is true only for page 0 of a list the block says is
+   * at most one page, holding `total-items` orders with no id twice. A page
+   * with no block, or with more than ORDERS_PER_PAGE orders, is an
+   * upstream_error, as it is in the full read, and a page whose result holds
+   * more JSON values than the node budget is a result_too_large.
    */
-  private async getUnpagedLiveOrders(
+  private async readOrderList(
     path: string,
     params: Record<string, unknown>,
+    kind: OrderListKind,
+  ): Promise<OrderListRead> {
+    const sent = { ...params };
+    for (const key of ["page-offset", "per-page"]) {
+      if (sent[key] === undefined || sent[key] === null) delete sent[key];
+    }
+    if (!("page-offset" in sent) && !("per-page" in sent)) {
+      const items = await this.getAllOrderPages(path, sent, kind);
+      return { items, complete: true, total_items: items.length };
+    }
+    const asked = sent["page-offset"] ?? 0;
+    const response = await this.client.get(path, { params: sent });
+    const page = readOrderPage(
+      response,
+      `page ${asked} of ${path}`,
+      true,
+      kind,
+    );
+    const paging = page.paging;
+    if (!paging) throw noPaginationBlock(kind, asked, path);
+    if (page.rows.length > ORDERS_PER_PAGE) {
+      throw overfullPage(kind, asked, path, page.rows.length);
+    }
+    // An offset sent as something other than a whole number is reported as
+    // the page the API says it answered.
+    const offset = wholeCount(asked) ?? paging.pageOffset;
+    if (offset === undefined) {
+      throw orderListUnreadable(
+        kind,
+        `The tastytrade API answered page ${asked} of ${path} without saying which page it is, so it cannot be told whether more pages follow. No partial list is returned and no state was changed.`,
+      );
+    }
+    // readOrderPage was told to require total-items.
+    const totalItems = paging.totalItems as number;
+    const perPage = pageSize(sent["per-page"]) ?? paging.perPage;
+    const result: OrderListRead = {
+      items: page.rows,
+      complete:
+        offset === 0 &&
+        paging.totalPages <= 1 &&
+        zeroPagesContradiction(page, "") === undefined &&
+        repeatedId(page.ids) === undefined &&
+        page.rows.length === totalItems,
+      total_items: totalItems,
+      page_offset: offset,
+      ...(perPage === undefined ? {} : { per_page: perPage }),
+      total_pages: paging.totalPages,
+      next_page_offset: offset + 1 < paging.totalPages ? offset + 1 : null,
+    };
+    // The result limit's bytes are checked on every read result; its node
+    // budget would cut the page short instead, so a page over it is refused.
+    const values = jsonValueCount(result);
+    if (values > this.resultLimit.nodes) {
+      throw orderListTooLarge(
+        PAGE_TOO_LARGE_HINT,
+        `Page ${asked} of ${path}, with its totals, holds ${valuesOver(values, this.resultLimit)}. No partial list is returned and no state was changed.`,
+      );
+    }
+    return result;
+  }
+
+  /**
+   * An order list read in one request with the caller's params only, for an
+   * endpoint that does not page it; `onePage` is the clause that says why.
+   * A `pagination` block is not expected; one that names more than one page
+   * is an upstream_error, since only page 0 was read. So is a response
+   * holding more than MAX_ORDERS_READ orders or naming a `total-items` over
+   * it, the most the paged read returns. When a block is sent, its
+   * `total-pages` of 0 or `total-items` must agree with the orders returned.
+   * A response where they do not, or that holds the same order twice, is read
+   * again, as the paged read is. A response too large for one tool result,
+   * measured as the paged read's pages are, is a result_too_large. Every
+   * request after the first is billed as upstream call debt.
+   */
+  private async getUnpagedOrders(
+    path: string,
+    params: Record<string, unknown>,
+    kind: OrderListKind,
+    onePage: string,
   ): Promise<unknown[]> {
     let requests = 0;
-    return readLiveOrdersUntilComplete(path, async () => {
-      if (requests++ > 0) chargeUpstreamCallDebt();
-      const response = await this.client.get(path, { params });
-      const page = readLiveOrderPage(response, path, false);
-      if (page.paging && page.paging.totalPages > 1) {
-        throw liveOrdersUnreadable(
-          `The tastytrade API answered ${path} with ${page.paging.totalPages} pages, although API version 20250813, which TASTYTRADE_ACCEPT_VERSION=${acceptVersion()} selects, returns this list in one response. No partial list is returned and no state was changed.`,
+    return readOrdersUntilComplete(
+      path,
+      async () => {
+        if (requests++ > 0) chargeUpstreamCallDebt();
+        const response = await this.client.get(path, { params });
+        const page = readOrderPage(response, path, false, kind);
+        if (page.paging && page.paging.totalPages > 1) {
+          throw orderListUnreadable(
+            kind,
+            `The tastytrade API answered ${path} with ${page.paging.totalPages} pages, ${onePage}. No partial list is returned and no state was changed.`,
+          );
+        }
+        if (page.rows.length > MAX_ORDERS_READ) {
+          throw orderListUnreadable(
+            kind,
+            `The tastytrade API answered ${path} with ${page.rows.length} orders in one response, more than the ${MAX_ORDERS_READ} this server reads. No partial list is returned and no state was changed.`,
+          );
+        }
+        if ((page.paging?.totalItems ?? 0) > MAX_ORDERS_READ) {
+          throw orderListUnreadable(
+            kind,
+            `${path} has ${page.paging?.totalItems} ${kind.orders}, more than the ${MAX_ORDERS_READ} this server reads; refusing to return a partial list. No state was changed.`,
+          );
+        }
+        // The one response is the one page, measured as the paged read's are.
+        fullReadSize(path, kind, this.resultLimit)(
+          page.rows,
+          page.rows.length,
+          1,
+          1,
         );
-      }
-      if (page.rows.length > MAX_LIVE_ORDERS) {
-        throw liveOrdersUnreadable(
-          `The tastytrade API answered ${path} with ${page.rows.length} orders in one response, more than the ${MAX_LIVE_ORDERS} this server reads. No partial list is returned and no state was changed.`,
-        );
-      }
-      if ((page.paging?.totalItems ?? 0) > MAX_LIVE_ORDERS) {
-        throw liveOrdersUnreadable(
-          `${path} has ${page.paging?.totalItems} live orders, more than the ${MAX_LIVE_ORDERS} this server reads; refusing to return a partial list. No state was changed.`,
-        );
-      }
-      const repeat = repeatedId(page.ids);
-      if (repeat !== undefined) {
-        return { repeated: `order ${repeat} twice in one response` };
-      }
-      const contradiction =
-        zeroPagesContradiction(page, "in one response") ??
-        totalItemsContradiction(
-          page.paging?.totalItems,
-          page.ids.length,
-          "in one response",
-        );
-      return contradiction ? { contradiction } : { items: page.rows };
-    });
+        const repeat = repeatedId(page.ids);
+        if (repeat !== undefined) {
+          return { repeated: `order ${repeat} twice in one response` };
+        }
+        const contradiction =
+          zeroPagesContradiction(page, "in one response") ??
+          totalItemsContradiction(
+            page.paging?.totalItems,
+            page.ids.length,
+            "in one response",
+          );
+        return contradiction ? { contradiction } : { items: page.rows };
+      },
+      kind,
+    );
   }
 
   async placeOrder(accountNumber: string, orderData: any) {
@@ -2439,30 +2810,44 @@ export class TastytradeClient {
   //   - BLAST  — All orders submitted simultaneously (no conditional)
   //   - PAIRS  — Pairs trade with ratio-based price threshold
 
+  /**
+   * Every complex order, or one page of them; see readOrderList. With no
+   * page_offset or per_page the whole list is read, as the searches are, and
+   * refused once it cannot fit in one tool result: the list has no date or
+   * status filter, so the result limit is the bound that fits it.
+   */
   async getComplexOrders(
     accountNumber: string,
     params?: { "page-offset"?: number; "per-page"?: number },
-  ) {
-    const response = await this.client.get(
+  ): Promise<OrderListRead> {
+    return this.readOrderList(
       apiPath([
         "/accounts/",
         seg("account_number", accountNumber),
         "/complex-orders",
       ]),
-      { params: params ?? {} },
+      params ?? {},
+      COMPLEX_ORDER_LIST,
     );
-    return envelopeItemsOrBody(response);
   }
 
+  /**
+   * Today's complex orders. The API sends this list in one response with no
+   * pagination block and ignores per-page, so it is read once, strictly, as
+   * the unpaged live-orders read is: it is the read that settles whether a
+   * complex-order submit whose outcome is unknown went through.
+   */
   async getLiveComplexOrders(accountNumber: string) {
-    const response = await this.client.get(
+    return this.getUnpagedOrders(
       apiPath([
         "/accounts/",
         seg("account_number", accountNumber),
         "/complex-orders/live",
       ]),
+      {},
+      LIVE_COMPLEX_ORDER_LIST,
+      "although this list is read in one response",
     );
-    return envelopeItemsOrBody(response);
   }
 
   async getComplexOrder(accountNumber: string, complexOrderId: string) {

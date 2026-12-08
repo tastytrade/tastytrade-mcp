@@ -55,11 +55,13 @@ let h: Harness | undefined;
  * rather than inheriting whatever the developer's shell happens to hold:
  * MAX_ORDER_NOTIONAL_USD is the sanity-check cap compared against the dry-run's
  * buying-power impact, and TASTYTRADE_READ_ONLY would withhold every write and
- * destructive tool outright.
+ * destructive tool outright. TASTYTRADE_MAX_RESULT_BYTES is pinned unset so
+ * the tests that set it leave nothing behind.
  */
 const PINNED_ENV = {
   MAX_ORDER_NOTIONAL_USD: "50000",
   TASTYTRADE_READ_ONLY: undefined,
+  TASTYTRADE_MAX_RESULT_BYTES: undefined,
 } as const;
 const priorEnv: Record<string, string | undefined> = {};
 
@@ -187,6 +189,22 @@ function sanityRoutes(): Route[] {
 // Order search & read
 // ---------------------------------------------------------------------------
 
+/** A route answering `path` with `fixture` and a pagination block. */
+function pagedRoute(
+  path: string,
+  fixture: { items: unknown[] },
+  pagination: Record<string, unknown> = {
+    "total-items": fixture.items.length,
+    "total-pages": fixture.items.length === 0 ? 0 : 1,
+  },
+): Route {
+  return {
+    matcher: path,
+    method: "GET",
+    reply: { raw: true, data: { data: fixture, pagination } },
+  };
+}
+
 describe("order search: tastytrade_search_orders / tastytrade_get_orders", () => {
   const fixture = loadFixture("tastytrade_search_orders") as {
     items: Array<Record<string, unknown>>;
@@ -195,11 +213,12 @@ describe("order search: tastytrade_search_orders / tastytrade_get_orders", () =>
   it("GETs /accounts/{n}/orders and kebab-cases the whole filter set", async () => {
     h = await createHarness({
       routes: [
-        {
-          matcher: `/accounts/${ACCT}/orders`,
-          method: "GET",
-          reply: { data: fixture },
-        },
+        pagedRoute(`/accounts/${ACCT}/orders`, fixture, {
+          "total-items": 100,
+          "total-pages": 4,
+          "per-page": 25,
+          "page-offset": 1,
+        }),
       ],
     });
 
@@ -216,7 +235,7 @@ describe("order search: tastytrade_search_orders / tastytrade_get_orders", () =>
       sort: "Asc",
       page_offset: 1,
       per_page: 25,
-    })) as Array<Record<string, unknown>>;
+    })) as { items: Array<Record<string, unknown>> };
 
     const req = requestFor(h, "GET", `/accounts/${ACCT}/orders`);
     // account_number is a path segment, so it must NOT also appear as a query
@@ -238,22 +257,24 @@ describe("order search: tastytrade_search_orders / tastytrade_get_orders", () =>
     expectKebabOnly(req);
     expect(req.body).toBeUndefined();
 
-    // Unwrapped to .data.data.items — the bare array, not the {items:…}
-    // envelope, which `toEqual` against the array already rejects.
-    expect(result).toEqual(fixture.items);
-    expect(result[0]).toHaveProperty("account-number");
+    // One page was asked for: .data.data.items under `items`, with the
+    // block's totals beside it and nothing else of the envelope.
+    expect(result).toEqual({
+      items: fixture.items,
+      complete: false,
+      total_items: 100,
+      total_pages: 4,
+      page_offset: 1,
+      per_page: 25,
+      next_page_offset: 2,
+    });
+    expect(result.items[0]).toHaveProperty("account-number");
   });
 
   it("treats tastytrade_get_orders as a byte-identical deprecated alias", async () => {
     jest.spyOn(Date, "now").mockReturnValue(PINNED_NOW);
     h = await createHarness({
-      routes: [
-        {
-          matcher: `/accounts/${ACCT}/orders`,
-          method: "GET",
-          reply: { data: fixture },
-        },
-      ],
+      routes: [pagedRoute(`/accounts/${ACCT}/orders`, fixture)],
     });
 
     const args = { account_number: ACCT, status: ["Filled"], per_page: 5 };
@@ -273,24 +294,260 @@ describe("order search: tastytrade_search_orders / tastytrade_get_orders", () =>
     expect(viaAlias).toEqual(viaSearch);
   });
 
-  it("adds only the default start-date when only the account is given", async () => {
+  it("adds only the default start-date, and reads every page, when only the account is given", async () => {
     jest.spyOn(Date, "now").mockReturnValue(PINNED_NOW);
+    h = await createHarness({
+      routes: [pagedRoute(`/accounts/${ACCT}/orders`, { items: [] })],
+    });
+
+    expect(
+      await callOk(h, "tastytrade_get_orders", { account_number: ACCT }),
+    ).toEqual({ items: [], complete: true, total_items: 0 });
+    expect(requestFor(h, "GET", `/accounts/${ACCT}/orders`).params).toEqual({
+      "start-date": DEFAULT_START_DATE,
+      "per-page": 200,
+      "page-offset": 0,
+    });
+  });
+
+  it("answers both modes in the shape its outputSchema advertises", async () => {
+    // 250 orders, two pages at 200: every page read, then page 1 alone.
+    const orders = Array.from({ length: 250 }, (_, i) => ({
+      ...fixture.items[0],
+      id: i + 1,
+    }));
     h = await createHarness({
       routes: [
         {
           matcher: `/accounts/${ACCT}/orders`,
           method: "GET",
-          reply: { data: { items: [] } },
+          reply: (req) => {
+            const offset = Number(req.params["page-offset"] ?? 0);
+            return {
+              raw: true,
+              data: {
+                data: { items: orders.slice(offset * 200, offset * 200 + 200) },
+                pagination: {
+                  "total-items": 250,
+                  "total-pages": 2,
+                  "per-page": 200,
+                  "page-offset": offset,
+                },
+              },
+            };
+          },
         },
       ],
     });
+    // Listing the tools compiles the client's output validators, so a result
+    // that does not match its outputSchema makes callTool throw.
+    await h.client.listTools();
+    const cases: Array<[Record<string, unknown>, Record<string, unknown>]> = [
+      [{}, { items: orders, complete: true, total_items: 250 }],
+      [
+        { page_offset: 1, per_page: 200 },
+        {
+          items: orders.slice(200),
+          complete: false,
+          total_items: 250,
+          total_pages: 2,
+          page_offset: 1,
+          per_page: 200,
+          next_page_offset: null,
+        },
+      ],
+    ];
+    for (const [args, expected] of cases) {
+      const res = (await h.client.callTool({
+        name: "tastytrade_search_orders",
+        arguments: { account_number: ACCT, start_date: "2026-01-01", ...args },
+      })) as {
+        isError?: boolean;
+        structuredContent?: unknown;
+        content: Array<{ text: string }>;
+      };
+      expect(res.isError).toBeFalsy();
+      expect(res.structuredContent).toEqual(expected);
+      expect(JSON.parse(res.content[0].text)).toEqual(expected);
+    }
+    expect(trace(h)).toHaveLength(3);
+  });
+});
 
-    expect(
-      await callOk(h, "tastytrade_get_orders", { account_number: ACCT }),
-    ).toEqual([]);
-    expect(requestFor(h, "GET", `/accounts/${ACCT}/orders`).params).toEqual({
-      "start-date": DEFAULT_START_DATE,
+describe("order lists: the result limit, read as the pages arrive", () => {
+  const fixture = loadFixture("tastytrade_search_orders") as {
+    items: Array<Record<string, unknown>>;
+  };
+  const SEARCH = `/accounts/${ACCT}/orders`;
+  const LIVE = `/accounts/${ACCT}/orders/live`;
+  const NO_CHANGE =
+    "The call made no change; repeating it unchanged will give the same answer.";
+  const HINT = `${NO_CHANGE} Ask for less: a narrower start_date and end_date, a status or underlying_symbol filter, or one page at a time with page_offset and per_page.`;
+  const LIVE_HINT = `${NO_CHANGE} To check for a particular order, search instead: tastytrade_search_orders for one account or tastytrade_search_customer_orders across accounts, with a start_date on or before the day the order was placed and a status or underlying_symbol that narrows it, and no page_offset or per_page.`;
+  const fmt = (n: number) => n.toLocaleString("en-US");
+
+  /** `n` orders of the recorded shape, each with `extra` added. */
+  const ordersOf = (n: number, extra: Record<string, unknown> = {}) =>
+    Array.from({ length: n }, (_, i) => ({
+      ...fixture.items[0],
+      id: i + 1,
+      ...extra,
+    }));
+
+  /**
+   * A server answering `path` with `orders`, 200 a page, under a result limit
+   * of `limit`.
+   */
+  async function serve(
+    orders: unknown[],
+    limit: number,
+    path = SEARCH,
+  ): Promise<Harness> {
+    process.env.TASTYTRADE_MAX_RESULT_BYTES = String(limit);
+    const pages = Math.ceil(orders.length / 200);
+    const harness = await createHarness({
+      routes: [
+        {
+          matcher: path,
+          method: "GET",
+          reply: (req) => {
+            const offset = Number(req.params["page-offset"] ?? 0);
+            return {
+              raw: true,
+              data: {
+                data: { items: orders.slice(offset * 200, offset * 200 + 200) },
+                pagination: {
+                  "total-items": orders.length,
+                  "total-pages": pages,
+                  "per-page": 200,
+                  "page-offset": offset,
+                },
+              },
+            };
+          },
+        },
+      ],
     });
+    // Compiles the client's output validators: a result that does not match
+    // the outputSchema makes callTool throw.
+    await harness.client.listTools();
+    return harness;
+  }
+
+  async function readWhole(
+    harness: Harness,
+    name = "tastytrade_search_orders",
+  ) {
+    return (await harness.client.callTool({
+      name,
+      arguments:
+        name === "tastytrade_search_orders"
+          ? { account_number: ACCT, start_date: "2026-01-01" }
+          : { account_number: ACCT },
+    })) as {
+      isError?: boolean;
+      structuredContent?: unknown;
+      content: Array<{ text: string }>;
+    };
+  }
+
+  const searches = (harness: Harness, path = SEARCH) =>
+    harness.requests.filter((r) => r.url === path).length;
+
+  it("refuses a search over the node budget with a coded error, not a cut-short list, when the byte limit is raised", async () => {
+    // 600 orders on three pages, each carrying 500 more values: page 0 holds
+    // about 106,000 values and pages 0 and 1 about 212,000, over the 200,000
+    // one result can carry, at a small fraction of 64 MiB.
+    h = await serve(
+      ordersOf(600, { filler: new Array<number>(500).fill(0) }),
+      64 * 1024 * 1024,
+    );
+    const res = await readWhole(h);
+    expect(res.isError).toBe(true);
+    expect(res.structuredContent).toBeUndefined();
+    const err = JSON.parse(res.content[0].text) as Record<string, unknown>;
+    expect(err).toMatchObject({
+      code: "result_too_large",
+      retryable: false,
+      hint: HINT,
+    });
+    expect(err.message).toMatch(
+      new RegExp(
+        `^${SEARCH} has 600 orders on 3 pages, and a result holding the 400 on pages 0 to 1 already comes to [0-9,]+ JSON values, over the 200,000 one tool result can carry\\. The remaining pages were not read`,
+      ),
+    );
+    expect(searches(h)).toBe(2);
+  });
+
+  it("returns a search at exactly the byte limit, and refuses it from the pages one byte under", async () => {
+    const orders = ordersOf(250);
+    const whole = { items: orders, complete: true, total_items: 250 };
+    const exact = Buffer.byteLength(JSON.stringify(whole), "utf8");
+
+    h = await serve(orders, exact);
+    const fits = await readWhole(h);
+    expect(fits.isError).toBeFalsy();
+    expect(fits.structuredContent).toEqual(whole);
+    await h.close();
+    _resetRateLimitsForTest();
+
+    h = await serve(orders, exact - 1);
+    const err = JSON.parse((await readWhole(h)).content[0].text) as Record<
+      string,
+      unknown
+    >;
+    // The search's own refusal, worded as the pages read, not the limit's
+    // refusal of a finished result.
+    expect(err).toMatchObject({ code: "result_too_large", hint: HINT });
+    expect(err.message).toBe(
+      `${SEARCH} has 250 orders on 2 pages, and a result holding the 250 on pages 0 to 1 already comes to ${fmt(exact)} bytes as compact JSON, over the ${fmt(exact - 1)}-byte limit for one tool result set by TASTYTRADE_MAX_RESULT_BYTES. No partial list is returned. No state was changed.`,
+    );
+  });
+
+  it("refuses today's orders over the node budget instead of returning them cut short, when the byte limit is raised", async () => {
+    // The same 600 heavy orders: as a bare array, page 0 holds about 106,000
+    // values and pages 0 and 1 about 212,000.
+    h = await serve(
+      ordersOf(600, { filler: new Array<number>(500).fill(0) }),
+      64 * 1024 * 1024,
+      LIVE,
+    );
+    const res = await readWhole(h, "tastytrade_get_live_orders");
+    expect(res.isError).toBe(true);
+    const err = JSON.parse(res.content[0].text) as Record<string, unknown>;
+    expect(err).toMatchObject({
+      code: "result_too_large",
+      retryable: false,
+      hint: LIVE_HINT,
+    });
+    expect(err.message).toMatch(
+      new RegExp(
+        `^${LIVE} has 600 live orders on 3 pages, and a result holding the 400 on pages 0 to 1 already comes to [0-9,]+ JSON values, over the 200,000 one tool result can carry\\. The remaining pages were not read`,
+      ),
+    );
+    expect(searches(h, LIVE)).toBe(2);
+  });
+
+  it("returns today's orders at exactly the byte limit, and refuses them from the pages one byte under", async () => {
+    // Today's orders come back as a bare array, and are measured as one.
+    const orders = ordersOf(250);
+    const exact = Buffer.byteLength(JSON.stringify(orders), "utf8");
+
+    h = await serve(orders, exact, LIVE);
+    const fits = await readWhole(h, "tastytrade_get_live_orders");
+    expect(fits.isError).toBeFalsy();
+    expect(JSON.parse(fits.content[0].text)).toEqual(orders);
+    await h.close();
+    _resetRateLimitsForTest();
+
+    h = await serve(orders, exact - 1, LIVE);
+    const err = JSON.parse(
+      (await readWhole(h, "tastytrade_get_live_orders")).content[0].text,
+    ) as Record<string, unknown>;
+    expect(err).toMatchObject({ code: "result_too_large", hint: LIVE_HINT });
+    expect(err.message).toBe(
+      `${LIVE} has 250 live orders on 2 pages, and a result holding the 250 on pages 0 to 1 already comes to ${fmt(exact)} bytes as compact JSON, over the ${fmt(exact - 1)}-byte limit for one tool result set by TASTYTRADE_MAX_RESULT_BYTES. No partial list is returned. No state was changed.`,
+    );
   });
 });
 
@@ -366,13 +623,7 @@ describe("customer-level order tools", () => {
     };
 
     h = await createHarness({
-      routes: [
-        {
-          matcher: "/customers/me/orders",
-          method: "GET",
-          reply: { data: fixture },
-        },
-      ],
+      routes: [pagedRoute("/customers/me/orders", fixture)],
     });
 
     const result = await callOk(h, "tastytrade_search_customer_orders", {
@@ -394,20 +645,22 @@ describe("customer-level order tools", () => {
       "start-date": DEFAULT_START_DATE,
     });
     expectKebabOnly(req);
-    expect(result).toEqual(fixture.items);
+    expect(result).toEqual({
+      items: fixture.items,
+      complete: true,
+      total_items: fixture.items.length,
+      total_pages: 1,
+      page_offset: 0,
+      per_page: 10,
+      next_page_offset: null,
+    });
   });
 
   // Was "defaults customer_id to 'me'". It is pinned
   // now, not defaulted: a default is a value a caller can replace.
   it("search_customer_orders always addresses the authenticated customer", async () => {
     h = await createHarness({
-      routes: [
-        {
-          matcher: "/customers/me/orders",
-          method: "GET",
-          reply: { data: { items: [] } },
-        },
-      ],
+      routes: [pagedRoute("/customers/me/orders", { items: [] })],
     });
 
     await callOk(h, "tastytrade_search_customer_orders", {
@@ -415,7 +668,11 @@ describe("customer-level order tools", () => {
     });
 
     expect(trace(h)).toEqual(["GET /customers/me/orders"]);
-    expect(h.lastRequest()?.params).toEqual({ "start-date": "2026-06-01" });
+    expect(h.lastRequest()?.params).toEqual({
+      "start-date": "2026-06-01",
+      "per-page": 200,
+      "page-offset": 0,
+    });
   });
 
   // This test would route `/customers/12345/orders/live`
@@ -1597,15 +1854,13 @@ describe("complex order reads", () => {
       "complex-order": Record<string, unknown>;
     }
   )["complex-order"];
+  // A listed complex order carries its id; the dry-run's has none yet.
+  const LISTED = { id: Number(COMPLEX_ID), ...COMPLEX_ORDER };
 
   it("get_complex_orders GETs /accounts/{n}/complex-orders with kebab pagination", async () => {
     h = await createHarness({
       routes: [
-        {
-          matcher: `/accounts/${ACCT}/complex-orders`,
-          method: "GET",
-          reply: { data: { items: [COMPLEX_ORDER] } },
-        },
+        pagedRoute(`/accounts/${ACCT}/complex-orders`, { items: [LISTED] }),
       ],
     });
 
@@ -1618,7 +1873,15 @@ describe("complex order reads", () => {
     const req = requestFor(h, "GET", `/accounts/${ACCT}/complex-orders`);
     expect(req.params).toEqual({ "page-offset": 0, "per-page": 50 });
     expectKebabOnly(req);
-    expect(result).toEqual([COMPLEX_ORDER]);
+    expect(result).toEqual({
+      items: [LISTED],
+      complete: true,
+      total_items: 1,
+      total_pages: 1,
+      page_offset: 0,
+      per_page: 50,
+      next_page_offset: null,
+    });
   });
 
   it("get_live_complex_orders GETs /accounts/{n}/complex-orders/live", async () => {
@@ -1627,7 +1890,7 @@ describe("complex order reads", () => {
         {
           matcher: `/accounts/${ACCT}/complex-orders/live`,
           method: "GET",
-          reply: { data: { items: [COMPLEX_ORDER] } },
+          reply: { data: { items: [LISTED] } },
         },
       ],
     });
@@ -1638,7 +1901,7 @@ describe("complex order reads", () => {
 
     expect(trace(h)).toEqual([`GET /accounts/${ACCT}/complex-orders/live`]);
     expect(h.lastRequest()?.params).toEqual({});
-    expect(result).toEqual([COMPLEX_ORDER]);
+    expect(result).toEqual([LISTED]);
   });
 
   it("get_complex_order GETs /accounts/{n}/complex-orders/{id} and unwraps to the object", async () => {
