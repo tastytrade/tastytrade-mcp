@@ -481,6 +481,21 @@ export function consumeToken(
   return entry;
 }
 
+/**
+ * Record that a call which used `token` was refused before its request was
+ * sent, so a later call presenting the token is told nothing was submitted with
+ * it rather than that the order may already have been placed.
+ *
+ * Only a "used" record changes. `Map.set` on an existing key keeps its place,
+ * so the oldest-first walk in `sweep` stays valid, and the retire time is kept.
+ */
+export function markTokenUnsent(token: unknown): void {
+  if (typeof token !== "string") return;
+  const record = retired.get(token);
+  if (record?.reason !== "used") return;
+  retired.set(token, { ...record, reason: "refused" });
+}
+
 /** For tests / introspection. Not for production use paths. */
 export function _resetTokensForTest(): void {
   tokens.clear();

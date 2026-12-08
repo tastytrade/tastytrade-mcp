@@ -664,11 +664,13 @@ describe("customer-level order tools", () => {
     });
 
     await callOk(h, "tastytrade_search_customer_orders", {
+      account_numbers: [ACCT],
       start_date: "2026-06-01",
     });
 
     expect(trace(h)).toEqual(["GET /customers/me/orders"]);
     expect(h.lastRequest()?.params).toEqual({
+      "account-numbers[]": [ACCT],
       "start-date": "2026-06-01",
       "per-page": 200,
       "page-offset": 0,
@@ -1966,16 +1968,12 @@ describe("complex order: dry_run_complex_order -> place_complex_order", () => {
   };
 
   /**
-   * `source` is deliberately still passed in here even though it is not an
-   * input-schema property: it keeps every complex-order round trip in this
-   * block doubling as proof that a caller-supplied value never reaches the
-   * wire. The dedicated assertions live in the attribution block at the end
-   * of the file.
+   * No `source` here: it is not an input-schema property, so the order tools
+   * refuse it. The attribution block at the end of the file covers that.
    */
   const OCO_ARGS = {
     account_number: ACCT,
     type: "OCO",
-    source: "spoofed-by-the-caller",
     orders: [COMPONENT, { ...COMPONENT, price: "1.0" }],
   };
 
@@ -2378,13 +2376,10 @@ describe("complex order: cancel and PAIRS-threshold edit", () => {
  * Two properties are genuinely NOT implied by those bodies, and are what this block is
  * for.
  *
- *   1. The stamp cannot be SPOOFED. `source` is not an input-schema property, but the
- *      dispatcher does not schema-validate arguments, so a determined caller can still
- *      send one. It has to be dropped on BOTH legs: riding along on only one makes the
- *      argsHash diverge, and the live call fails with a spurious binding mismatch
- *      instead of a clean override. Each row drives the real dry-run → live round
- *      trip, and `callOk` throwing on an error envelope is what makes the surviving
- *      trip proof the binding held.
+ *   1. The stamp cannot be SPOOFED. `source` is not an input-schema property, so the
+ *      order tools refuse it on BOTH legs before anything is sent, and the refused
+ *      live call spends nothing: the same token then submits without it. Each row
+ *      drives the real dry-run → live round trip.
  *   2. No tool ADVERTISES `source` as an input, on any endpoint.
  */
 describe("order-source attribution", () => {
@@ -2481,7 +2476,7 @@ describe("order-source attribution", () => {
   ];
 
   it.each(SPOOF_CASES)(
-    "$flow overrides a caller-supplied source on both legs",
+    "$flow refuses a caller-supplied source on both legs",
     async ({ dryRunTool, liveTool, args, dryRun, live }) => {
       h = await createHarness({
         routes: [
@@ -2504,17 +2499,21 @@ describe("order-source attribution", () => {
       });
 
       const spoofed = { ...args, source: SPOOF };
-      const dry = (await callOk(h, dryRunTool, spoofed)) as {
+      const refused = /has no parameter source, so the call is refused/;
+      expect((await callError(h, dryRunTool, spoofed)).message).toMatch(
+        refused,
+      );
+      expect(h.requests).toEqual([]);
+      const dry = (await callOk(h, dryRunTool, args)) as {
         confirmation_token: string;
       };
-      // If the override landed on only one leg the argsHash would not match and
-      // this call would come back as a `confirmation_mismatch` envelope, which
-      // callOk turns into a thrown error — so reaching the assertions at all is
-      // already half the proof.
-      await callOk(h, liveTool, {
-        ...spoofed,
-        confirmation_token: dry.confirmation_token,
+      const liveArgs = { ...args, confirmation_token: dry.confirmation_token };
+      const liveRefusal = await callError(h, liveTool, {
+        ...liveArgs,
+        source: SPOOF,
       });
+      expect(liveRefusal.message).toMatch(refused);
+      await callOk(h, liveTool, liveArgs);
 
       for (const req of [
         requestFor(h, dryRun.method, dryRun.url),

@@ -518,23 +518,21 @@ describe("a leg quantity the order-size check cannot compare", () => {
     expect(h.requests).toHaveLength(0);
   });
 
-  it("still accepts an absent legs, which the API is what rejects", async () => {
-    // The fail-closed rule must not close on the shape `(args.legs ?? []).map`
-    // is already well defined for. Refusing `undefined` here would change what
-    // an unrelated caller sees, and the schema's `required: ["legs"]` plus the
-    // broker are what own that case.
+  it("leaves an absent legs to the required-argument check", async () => {
+    // The schema's `required: ["legs"]` owns that case, and the dispatcher
+    // enforces it before anything is sent.
     h = await createHarness({ routes: routes() });
-    const out = (await callOk(h, "tastytrade_dry_run_order", {
+    const err = await callError(h, "tastytrade_dry_run_order", {
       account_number: ACCT,
       order_type: "Limit",
       time_in_force: "Day",
       price: "10.00",
       price_effect: "Debit",
-    })) as Record<string, unknown>;
+    });
 
-    expect(out).toBeDefined();
-    // It reached the broker rather than being refused locally.
-    expect(h.requests.filter((r) => r.method === "POST")).not.toHaveLength(0);
+    expect(err.code).toBe("validation");
+    expect(err.message).toContain("are missing `legs`, which this tool");
+    expect(h.requests).toHaveLength(0);
   });
 
   // -------------------------------------------------------------------------

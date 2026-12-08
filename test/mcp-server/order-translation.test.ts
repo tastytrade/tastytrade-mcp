@@ -173,6 +173,25 @@ describe("buildOrderBody — snake_case → kebab-case", () => {
     expect(body.legs).toEqual([]);
   });
 
+  // The dispatcher refuses undeclared keys on the order tools; the builder
+  // still copies only the fields it knows, so neither layer relies on the other.
+  it("copies only the fields it knows, at the top and in a leg", () => {
+    const leg = {
+      instrument_type: "Equity",
+      symbol: "AAPL",
+      action: "Buy to Open",
+      quantity: 1,
+    };
+    const base = { time_in_force: "Day", order_type: "Market", legs: [leg] };
+    const extra = {
+      ...base,
+      quantity: 9999,
+      "order-type": "Limit",
+      legs: [{ ...leg, price: "0.01", "remaining-quantity": 500 }],
+    };
+    expect(buildOrderBody(extra)).toEqual(buildOrderBody(base));
+  });
+
   it("sends external_identifier as external-identifier, and no key without one", () => {
     const base = { time_in_force: "Day", order_type: "Market", legs: [] };
     expect(
@@ -454,6 +473,18 @@ describe("buildComplexOrderBody", () => {
       buildComplexOrderBody({ type: "OCO", orders: [], source: "forged" })
         .source,
     ).toBe(MCP_ORDER_SOURCE);
+  });
+
+  it("copies only the fields it knows, in the trigger and each component", () => {
+    const part = { order_type: "Market", time_in_force: "Day", legs: [] };
+    const base = { type: "OTO", trigger_order: part, orders: [part] };
+    const extra = {
+      ...base,
+      bogus: 1,
+      trigger_order: { ...part, "order-type": "Limit" },
+      orders: [{ ...part, quantity: 9999 }],
+    };
+    expect(buildComplexOrderBody(extra)).toEqual(buildComplexOrderBody(base));
   });
 
   it("does not stamp the source onto the nested component orders", () => {

@@ -140,10 +140,11 @@ describe("namedAccounts", () => {
     expect(namedAccounts({ account_number: "5WX00001" })).toEqual(["5WX00001"]);
   });
 
-  it("reads every string element of the plural field", () => {
-    expect(
-      namedAccounts({ account_numbers: ["5WX1", 7, null, "", "5WX2"] }),
-    ).toEqual(["5WX1", "5WX2"]);
+  it("reads every element of the plural field", () => {
+    expect(namedAccounts({ account_numbers: ["5WX1", "5WX2"] })).toEqual([
+      "5WX1",
+      "5WX2",
+    ]);
   });
 
   it("reads both at once", () => {
@@ -159,14 +160,42 @@ describe("namedAccounts", () => {
       "5WX00001",
       42,
       {},
-      { account_number: "" },
-      { account_number: 42 },
-      { account_number: { nested: "5WX1" } },
-      { account_numbers: "5WX1" },
-      { account_numbers: {} },
+      { account_number: undefined },
+      { account_numbers: [] },
     ]) {
       expect([bag, namedAccounts(bag)]).toEqual([bag, []]);
     }
+  });
+
+  // Skipping these named no account, so the gate let the call through while
+  // the value was still sent: an array as its one element, a number as digits.
+  it.each([
+    [{ account_number: ["5WX77777"] }, "`account_number` is an array"],
+    [{ account_number: [["5WX77777"]] }, "`account_number` is an array"],
+    [{ account_number: { n: "5WX77777" } }, "`account_number` is an object"],
+    [{ account_number: 12345 }, "`account_number` is a number"],
+    [{ account_number: false }, "`account_number` is a boolean"],
+    [{ account_number: "" }, "`account_number` is an empty string"],
+    [{ account_number: null }, "`account_number` is null"],
+    [{ account_numbers: "5WX77777" }, "`account_numbers` is a string"],
+    [{ account_numbers: {} }, "`account_numbers` is an object"],
+    [{ account_numbers: ["5WX1", 7] }, "`account_numbers[1]` is a number"],
+    [{ account_numbers: [["5WX77777"]] }, "`account_numbers[0]` is an array"],
+    [{ account_numbers: [""] }, "`account_numbers[0]` is an empty string"],
+    [{ account_numbers: [null] }, "`account_numbers[0]` is null"],
+  ])("refuses %j rather than skipping it", (bag, start) => {
+    let refusal: ToolError | undefined;
+    try {
+      namedAccounts(bag);
+    } catch (e) {
+      refusal = (e as { toolError: ToolError }).toolError;
+    }
+    expect(refusal?.code).toBe("validation");
+    expect(refusal?.retryable).toBe(false);
+    expect(refusal?.message).toBe(
+      `${start}, not an account number, so it cannot be checked against the ` +
+        "accounts this server's credential holds, and the request was not sent.",
+    );
   });
 });
 

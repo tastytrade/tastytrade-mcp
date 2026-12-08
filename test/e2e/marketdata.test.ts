@@ -549,7 +549,10 @@ describe("market metrics", () => {
       ],
     });
 
-    await callOk(h, "tastytrade_get_earnings_reports", { symbol: "BRK/B" });
+    await callOk(h, "tastytrade_get_earnings_reports", {
+      symbol: "BRK/B",
+      start_date: "2025-01-01",
+    });
 
     // The sibling above pinned the dividends path only, so getEarningsReports
     // could drop its encodeURIComponent with the whole suite still green —
@@ -562,7 +565,7 @@ describe("market metrics", () => {
     expect(url.split("/")).toHaveLength(5);
   });
 
-  it("GETs the earnings-reports path — but sends NO date range, which the API requires", async () => {
+  it("GETs the earnings-reports path with the start date the API requires", async () => {
     const items = [
       { "occurred-date": "2026-01-30", eps: 2.41 },
       { "occurred-date": "2025-10-30", eps: 1.64 },
@@ -579,6 +582,7 @@ describe("market metrics", () => {
 
     const earnings = await callOk(h, "tastytrade_get_earnings_reports", {
       symbol: "AAPL",
+      start_date: "2025-01-01",
     });
 
     const req = h.lastRequest()!;
@@ -587,15 +591,8 @@ describe("market metrics", () => {
       "/market-metrics/historic-corporate-events/earnings-reports/AAPL",
     );
     expect(earnings).toEqual(items);
-
-    // FINDING (broken tool): market-metrics.md documents `start-date` as a REQUIRED
-    // query parameter here. But the tool's inputSchema exposes only `symbol` and
-    // decorateTool sets `additionalProperties: false`, so an agent CANNOT pass a date
-    // range — and the client passes no params at all. Against the live API this 422s every
-    // time, while the tool's own description tells the agent "`start_date` (YYYY-MM-DD) is
-    // mandatory": an argument the schema forbids. This pins the current (empty) param set
-    // so the fix is visible when it lands.
-    expect(req.params).toEqual({});
+    // Without start_date the call is refused before anything is sent.
+    expect(req.params).toEqual({ "start-date": "2025-01-01" });
   });
 });
 

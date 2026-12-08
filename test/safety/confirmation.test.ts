@@ -10,6 +10,7 @@ import {
   issueToken,
   consumeToken,
   canonicalize,
+  markTokenUnsent,
   _resetTokensForTest,
   _retiredCountForTest,
   _tokenCountForTest,
@@ -811,5 +812,62 @@ describe("the refusal for a token that is no longer live", () => {
     expect(_retiredCountForTest()).toBe(RETIRED_MAX);
     expect(refusedAgain(first).message).toContain("no record of it");
     expect(refusedAgain(last).message).toContain("already used this one");
+  });
+
+  const REFUSED =
+    "an earlier tastytrade_place_order call presented this one and was refused before anything was sent, so nothing was submitted with it.";
+
+  it("markTokenUnsent turns a used token into a refused one, without adding a record", () => {
+    const token = spentBySubmit();
+    const before = _retiredCountForTest();
+    markTokenUnsent(token);
+    expect(_retiredCountForTest()).toBe(before);
+    const refusal = refusedAgain(token);
+    expect(refusal.code).toBe("dry_run_required");
+    expect(refusal.message).toContain(REFUSED);
+    expect(refusal.message).not.toContain("may already have been placed");
+  });
+
+  it("markTokenUnsent leaves refused, expired, unknown and non-string tokens alone", () => {
+    jest.useFakeTimers();
+    try {
+      const used = spentBySubmit();
+      const refused = issueToken("place_order", {}, ARGS, BOUND_TARGETS).token;
+      refusalOf(() =>
+        consumeToken(refused, "edit_order", ARGS, BOUND_TARGETS.submit),
+      );
+      const expired = issueToken("place_order", {}, ARGS, BOUND_TARGETS).token;
+      jest.advanceTimersByTime(60_001);
+      const tokens = [refused, expired, "never-issued", used];
+      const messages = () => tokens.map((t) => refusedAgain(t).message);
+      const was = messages();
+      const before = _retiredCountForTest();
+      for (const t of [...tokens.slice(0, 3), undefined, null, 1, [used]]) {
+        markTokenUnsent(t);
+      }
+      expect(messages()).toEqual(was);
+      expect(was[0]).toContain("tastytrade_edit_order call presented this one");
+      expect(was[1]).toContain("expired before it was used");
+      expect(was[2]).toContain("no record of it");
+      expect(was[3]).toContain("already used this one");
+      expect(_retiredCountForTest()).toBe(before);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it("markTokenUnsent keeps the time the token was retired, so it is forgotten on schedule", () => {
+    jest.useFakeTimers();
+    try {
+      const token = spentBySubmit();
+      jest.advanceTimersByTime(12 * 60 * 60_000);
+      markTokenUnsent(token);
+      jest.advanceTimersByTime(12 * 60 * 60_000);
+      expect(refusedAgain(token).message).toContain(REFUSED);
+      jest.advanceTimersByTime(1);
+      expect(refusedAgain(token).message).toContain("no record of it");
+    } finally {
+      jest.useRealTimers();
+    }
   });
 });

@@ -278,6 +278,32 @@ const WRITE_RECONCILE_HINT_OTHER =
   "made again; if it is present, the request landed — do not send it again.";
 
 /**
+ * The wording for a cancel (a DELETE on an order path). A cancel uses no token
+ * and opens nothing, so the order advice above is wrong for it: an order that is
+ * still working has not taken the cancel, and sending it again is safe. A
+ * complex order has no status of its own, so each of its orders is checked.
+ */
+const WRITE_OUTCOME_UNKNOWN_CANCEL =
+  WRITE_OUTCOME_UNKNOWN_PREFIX +
+  "Read the order's status, or for a complex order the status of each order " +
+  "in it, before sending the cancel again.";
+
+const WRITE_RECONCILE_HINT_CANCEL =
+  WRITE_RECONCILE_PREFIX +
+  "Read the order by its id with tastytrade_get_order. For a complex order, " +
+  "read it with tastytrade_get_complex_order and check each component order's " +
+  "status: the trigger order and every entry in orders. A complex order has " +
+  "no status of its own and its orders can differ, so a Filled trigger order " +
+  "does not mean the rest are done: its bracket orders may still be working. " +
+  "Cancel Requested, Remove Pending or Cancelled means the cancel reached that " +
+  "order. A working status (Received, Routed, In Flight, Live, Contingent or " +
+  "Replace Requested) means it has not reached it yet. A read taken straight " +
+  "after this error can lag, so read again a moment later, and if any order is " +
+  "still working, send the cancel again: a cancel opens no position and uses " +
+  "no confirmation token. Filled, Expired or Rejected means that order had " +
+  "nothing left to cancel; if one filled, read tastytrade_get_positions.";
+
+/**
  * Whether an unacknowledged request could have created, replaced or cancelled
  * an ORDER, and so whether the advice above may name live orders and positions.
  *
@@ -295,15 +321,28 @@ function isOrderEndpoint(config: { url?: string } | undefined): boolean {
   return /\/(complex-)?orders(\/|$)/.test(path);
 }
 
+/** Whether the failed request was a cancel: a DELETE on an order path. */
+function isCancel(
+  config: { method?: string; url?: string } | undefined,
+): boolean {
+  return config?.method?.toUpperCase() === "DELETE" && isOrderEndpoint(config);
+}
+
 /** The unknown-outcome sentence appropriate to the endpoint that failed. */
-function outcomeUnknown(config: { url?: string } | undefined): string {
+function outcomeUnknown(
+  config: { method?: string; url?: string } | undefined,
+): string {
+  if (isCancel(config)) return WRITE_OUTCOME_UNKNOWN_CANCEL;
   return isOrderEndpoint(config)
     ? WRITE_OUTCOME_UNKNOWN_ORDER
     : WRITE_OUTCOME_UNKNOWN_OTHER;
 }
 
 /** The reconciliation hint appropriate to the endpoint that failed. */
-function reconcileHint(config: { url?: string } | undefined): string {
+function reconcileHint(
+  config: { method?: string; url?: string } | undefined,
+): string {
+  if (isCancel(config)) return WRITE_RECONCILE_HINT_CANCEL;
   return isOrderEndpoint(config)
     ? WRITE_RECONCILE_HINT_ORDER
     : WRITE_RECONCILE_HINT_OTHER;
@@ -1566,9 +1605,13 @@ interface IntendedSegment {
  * Raised BEFORE the request is built, so a half-rendered path is never dispatched.
  *
  * What it still does NOT judge is a value that renders successfully AND names
- * exactly one segment: `undefined` becomes the literal `"undefined"`, because
- * requiredness and shape belong to the tool schema. The change is that "renders
- * successfully" is not the only test.
+ * exactly one segment: `undefined` becomes the literal `"undefined"`, and an
+ * object becomes `"[object Object]"`. The MCP dispatcher refuses, before any
+ * request is built, a tool call that leaves out a required argument or sends a
+ * required string argument as an object, an array or a boolean, and the account
+ * gate refuses an account number that is not a non-empty string. An optional
+ * argument, and a direct caller of this client, get no such check. The change is
+ * that "renders successfully" is not the only test.
  */
 function apiPath(parts: readonly PathPart[]): string {
   const rendered: string[] = [];

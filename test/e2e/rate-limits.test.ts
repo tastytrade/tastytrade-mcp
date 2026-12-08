@@ -803,11 +803,11 @@ function globalTokensLeft(): number {
 const FANOUT_TOOLS: Array<[string, Record<string, unknown>]> = [
   [
     "tastytrade_add_watchlist_symbol",
-    { name: "Movers", symbol: "AAPL", instrument_type: "Equity" },
+    { watchlist_name: "Movers", symbol: "AAPL", instrument_type: "Equity" },
   ],
   [
     "tastytrade_remove_watchlist_symbol",
-    { name: "Movers", symbol: "SPY", instrument_type: "Equity" },
+    { watchlist_name: "Movers", symbol: "SPY", instrument_type: "Equity" },
   ],
 ];
 
@@ -845,7 +845,7 @@ describe("the watchlist fan-out pays for the requests it actually makes", () => 
       const res = (await h.client.callTool({
         name: "tastytrade_add_watchlist_symbol",
         arguments: {
-          name: "Movers",
+          watchlist_name: "Movers",
           symbol: "AAPL",
           instrument_type: "Equity",
         },
@@ -861,7 +861,7 @@ describe("the watchlist fan-out pays for the requests it actually makes", () => 
     // the PUT would abandon a modification already computed.
     for (let i = 0; i < GLOBAL_PER_SECOND - 1; i++) chargeRateLimit({});
     await callOk(h, "tastytrade_add_watchlist_symbol", {
-      name: "Movers",
+      watchlist_name: "Movers",
       symbol: "AAPL",
       instrument_type: "Equity",
     });

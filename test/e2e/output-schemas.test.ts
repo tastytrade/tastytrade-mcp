@@ -300,7 +300,7 @@ const FIXTURE_ARGS: Record<string, Record<string, unknown>> = {
       },
     ],
   },
-  tastytrade_get_customer_live_orders: {},
+  tastytrade_get_customer_live_orders: { account_numbers: [ACCT] },
   tastytrade_get_future_option_products: {},
   tastytrade_get_future_product: { exchange: "CME", code: "ES" },
   tastytrade_get_future_products: {},
@@ -320,7 +320,7 @@ const FIXTURE_ARGS: Record<string, Record<string, unknown>> = {
     symbols: [{ symbol: "AAPL", instrument_type: "Equity" }],
   },
   tastytrade_get_transactions: { account_number: ACCT },
-  tastytrade_search_customer_orders: {},
+  tastytrade_search_customer_orders: { account_numbers: [ACCT] },
   tastytrade_search_orders: { account_number: ACCT },
 };
 

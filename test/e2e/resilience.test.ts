@@ -289,6 +289,16 @@ function expectAmbiguousWriteEnvelope(err: ToolError): void {
   expect(err.hint ?? "").toMatch(/confirmation token/i);
 }
 
+/** The same contract for a cancel, whose recovery is a read of the order. */
+function expectAmbiguousCancelEnvelope(err: ToolError): void {
+  expect(err.retryable).toBe(false);
+  expect(err.retry_after_ms).toBeUndefined();
+  expect(err.message).toMatch(/outcome is UNKNOWN/i);
+  expect(err.message).toMatch(/before sending the cancel again/);
+  expect(err.hint ?? "").toMatch(/tastytrade_get_order\b/);
+  expect(err.hint ?? "").toMatch(/still working, send the cancel again/);
+}
+
 const REPO_ROOT = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
   "..",
@@ -807,9 +817,8 @@ describe("a timeout on a write", () => {
   });
 
   it("applies to a DELETE — a cancel that may or may not have landed", async () => {
-    // A cancel is not risk-free to repeat blindly either: "did my cancel land"
-    // has to be answered by reading, because a resent cancel on an order that
-    // already filled is a different decision entirely.
+    // "Did my cancel land" is answered by reading the order: still working means
+    // it did not, and a cancel may then be sent again.
     h = await createHarness({
       routes: [
         {
@@ -828,7 +837,10 @@ describe("a timeout on a write", () => {
     expect(err.code).toBe("network");
     expect(err.retryable).toBe(false);
     expect(err.message).toMatch(/outcome is UNKNOWN/i);
-    expect(err.message).toMatch(/duplicate the order or the cancel/i);
+    expect(err.message).toMatch(
+      /Read the order's status, .* before sending the cancel again/,
+    );
+    expect(err.hint).toMatch(/tastytrade_get_order/);
   });
 
   it("applies to a PUT (replace)", async () => {
@@ -882,12 +894,16 @@ describe("a timeout on a write", () => {
     const dry = (await callOk(h, "tastytrade_dry_run_edit_order", {
       account_number: ACCT,
       order_id: ORDER_ID,
+      order_type: "Limit",
+      time_in_force: "Day",
       price: "1.10",
       price_effect: "Credit",
     })) as { confirmation_token: string };
     const err = await envelope(h, "tastytrade_edit_order", {
       account_number: ACCT,
       order_id: ORDER_ID,
+      order_type: "Limit",
+      time_in_force: "Day",
       price: "1.10",
       price_effect: "Credit",
       confirmation_token: dry.confirmation_token,
@@ -968,7 +984,7 @@ describe("a write the transport never resolved", () => {
     });
 
     expect(err.code).toBe("network");
-    expectAmbiguousWriteEnvelope(err);
+    expectAmbiguousCancelEnvelope(err);
   });
 
   it("leaves a reset socket on a READ plainly retryable", async () => {
@@ -1058,7 +1074,7 @@ describe("a write the broker answered with a server-side status", () => {
     const err = await cancelAgainst(504);
 
     expect(err.code).toBe("upstream_error");
-    expectAmbiguousWriteEnvelope(err);
+    expectAmbiguousCancelEnvelope(err);
     // The status is still reported — the operator needs to know who answered.
     expect(err.upstream?.status).toBe(504);
   });
@@ -1069,7 +1085,7 @@ describe("a write the broker answered with a server-side status", () => {
       _resetRateLimitsForTest();
       const err = await cancelAgainst(status);
       expect(err.code).toBe("upstream_error");
-      expectAmbiguousWriteEnvelope(err);
+      expectAmbiguousCancelEnvelope(err);
       expect(err.upstream?.status).toBe(status);
     }
   });
@@ -1931,8 +1947,9 @@ describe("the token endpoint stalling", () => {
  * that reading suggests is wasted, while the one that works is ruled out.
  *
  * `{"toString": 1, "valueOf": 2}` is the whole exploit: `JSON.parse` keeps it, a JSON
- * Schema `type: "string"` is advisory, and the dispatcher passes
- * `args.account_number` to the client as it arrived.
+ * Schema `type: "string"` is advisory, and the dispatcher passed
+ * `args.account_number` to the client as it arrived. It now refuses a required
+ * string argument sent as an object first; these cases hold either way.
  */
 describe("an argument that cannot be rendered is the caller's fault", () => {
   /** Parsed, not written as a literal — this is a value an agent can send. */
@@ -2436,6 +2453,9 @@ describe("the in-doubt envelope fires only where the doubt is real", () => {
 
     const err = await envelope(h, "tastytrade_dry_run_margin_impact", {
       account_number: ACCT,
+      underlying_symbol: "AAPL",
+      order_type: "Limit",
+      time_in_force: "Day",
       legs: MARGIN_DRY_RUN_LEGS,
     });
 
@@ -2484,8 +2504,9 @@ describe("the in-doubt envelope fires only where the doubt is real", () => {
     });
 
     expect(err.message).toMatch(/outcome is UNKNOWN/i);
-    expect(err.message).toMatch(/duplicate the order or the cancel/i);
-    expect(`${err.message} ${err.hint ?? ""}`).toMatch(/live orders/i);
+    expect(err.message).toMatch(/the order's status/i);
+    expect(err.hint ?? "").toMatch(/tastytrade_get_order\b/);
+    expect(err.hint ?? "").toMatch(/tastytrade_get_positions/);
   });
 
   it("reports an unreadable margin dry-run reply as a read, not a write", async () => {
@@ -2503,6 +2524,9 @@ describe("the in-doubt envelope fires only where the doubt is real", () => {
 
     const err = await envelope(h, "tastytrade_dry_run_margin_impact", {
       account_number: ACCT,
+      underlying_symbol: "AAPL",
+      order_type: "Limit",
+      time_in_force: "Day",
       legs: MARGIN_DRY_RUN_LEGS,
     });
 
@@ -2747,6 +2771,25 @@ describe("the two unknown-outcome wordings are assigned from the real endpoint s
     });
     expect(unknownOrDeprecated).toEqual([]);
   });
+
+  it.each(["/accounts/X/orders/X", "/accounts/X/complex-orders/X"])(
+    "a cancel of %s names only tools that exist and are not deprecated",
+    (endpoint) => {
+      const err = inDoubtEnvelope("DELETE", endpoint);
+      const advice = `${err.message} ${err.hint ?? ""}`;
+      const named = [...new Set(advice.match(/\btastytrade_[a-z_]+/g) ?? [])];
+      expect(named.sort()).toEqual([
+        "tastytrade_get_complex_order",
+        "tastytrade_get_order",
+        "tastytrade_get_positions",
+      ]);
+      const unknownOrDeprecated = named.filter((tool) => {
+        const description = TOOL_METADATA[tool]?.description;
+        return description === undefined || /DEPRECATED/.test(description);
+      });
+      expect(unknownOrDeprecated).toEqual([]);
+    },
+  );
 
   it.each([
     "/accounts/X/orders",

@@ -127,20 +127,51 @@ export function readAccountSet(payload: unknown): AccountSetReading {
  * did. A caller that sends an account number under one of these names is
  * claiming to act on that account, and the claim is checked whether or not the
  * tool it sent it to admits the field.
+ *
+ * Fails closed. A field that is present but is not a non-empty string (for
+ * `account_numbers`, an array of them) is refused here, not skipped: skipped, it
+ * named no account, so the gate let the call through while the value still
+ * reached a path or a query, `["5WX…"]` as `5WX…` and `0` as `0`.
  */
 export function namedAccounts(args: unknown): string[] {
   if (args === null || typeof args !== "object") return [];
   const bag = args as Record<string, unknown>;
   const found: string[] = [];
   const single = bag.account_number;
-  if (typeof single === "string" && single.length > 0) found.push(single);
+  if (single !== undefined) {
+    found.push(checkableAccount("account_number", single));
+  }
   const many = bag.account_numbers;
-  if (Array.isArray(many)) {
-    for (const value of many) {
-      if (typeof value === "string" && value.length > 0) found.push(value);
-    }
+  if (many !== undefined) {
+    if (!Array.isArray(many)) uncheckableAccount("account_numbers", many);
+    many.forEach((value, i) =>
+      found.push(checkableAccount(`account_numbers[${i}]`, value)),
+    );
   }
   return found;
+}
+
+function checkableAccount(field: string, value: unknown): string {
+  if (typeof value === "string" && value.length > 0) return value;
+  return uncheckableAccount(field, value);
+}
+
+function kindOf(value: unknown): string {
+  if (value === null) return "null";
+  if (value === "") return "an empty string";
+  if (Array.isArray(value)) return "an array";
+  return typeof value === "object" ? "an object" : `a ${typeof value}`;
+}
+
+function uncheckableAccount(field: string, value: unknown): never {
+  throw toolError({
+    code: "validation",
+    message:
+      `\`${field}\` is ${kindOf(value)}, not an account number, so it cannot be checked ` +
+      "against the accounts this server's credential holds, and the request was not sent.",
+    retryable: false,
+    hint: "Send account_number as one account number string, and account_numbers as an array of them, as tastytrade_get_accounts lists them.",
+  });
 }
 
 /**

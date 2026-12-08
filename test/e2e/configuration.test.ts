@@ -564,6 +564,8 @@ describe("read-only mode is enabled only by an affirmative value", () => {
     // past the read-only gate into the real safety layer.
     const err = await callError(h, "tastytrade_place_order", {
       account_number: "5WX00001",
+      order_type: "Limit",
+      time_in_force: "Day",
       legs: [],
     });
     expect(err.code).toBe("dry_run_required");
