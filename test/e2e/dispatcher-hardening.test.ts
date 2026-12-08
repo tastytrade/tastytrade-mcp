@@ -290,6 +290,29 @@ describe("resources/read is metered, by fan-out and by endpoint", () => {
     expect(spentGlobal()).toBe(3);
   });
 
+  it("charges a two-page live-orders read two tokens, one per page", async () => {
+    h.route({
+      matcher: `/accounts/${ACCOUNT}/orders/live`,
+      method: "GET",
+      reply: (req) => {
+        const offset = Number(req.params["page-offset"]);
+        return {
+          raw: true,
+          data: {
+            data: { items: [{ id: offset + 1, status: "Live" }] },
+            pagination: { "total-pages": 2, "total-items": 2 },
+          },
+        };
+      },
+    });
+
+    await readOk(h, `tastytrade://accounts/${ACCOUNT}/orders/live`);
+
+    expect(h.requests.map((r) => r.params["page-offset"])).toEqual([0, 1]);
+    expect(h.requests).toHaveLength(2);
+    expect(spentGlobal()).toBe(2);
+  });
+
   it("charges every published endpoint ceiling the template actually reaches", async () => {
     // Billing a resource read to the global cap ALONE was the honest hole left
     // by the first pass. The summary read is one GET each of balances,

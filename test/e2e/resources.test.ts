@@ -792,7 +792,16 @@ describe("resources/read: today's orders", () => {
         {
           matcher: "/accounts/5WX00001/orders/live",
           method: "GET",
-          reply: { data: fixture },
+          reply: {
+            raw: true,
+            data: {
+              data: fixture,
+              pagination: {
+                "total-pages": 1,
+                "total-items": fixture.items.length,
+              },
+            },
+          },
         },
       ],
     });

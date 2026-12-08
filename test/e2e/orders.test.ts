@@ -333,7 +333,16 @@ describe("order read: tastytrade_get_order / tastytrade_get_live_orders", () => 
         {
           matcher: `/accounts/${ACCT}/orders/live`,
           method: "GET",
-          reply: { data: fixture },
+          reply: {
+            raw: true,
+            data: {
+              data: fixture,
+              pagination: {
+                "total-pages": 1,
+                "total-items": fixture.items.length,
+              },
+            },
+          },
         },
       ],
     });
@@ -424,7 +433,16 @@ describe("customer-level order tools", () => {
         {
           matcher: "/customers/me/orders/live",
           method: "GET",
-          reply: { data: fixture },
+          reply: {
+            raw: true,
+            data: {
+              data: fixture,
+              pagination: {
+                "total-pages": 1,
+                "total-items": fixture.items.length,
+              },
+            },
+          },
         },
       ],
     });

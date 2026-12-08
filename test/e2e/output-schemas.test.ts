@@ -102,9 +102,15 @@ afterEach(async () => {
  * already pin every URL), so the tool under test cannot fail for the unrelated
  * reason that its endpoint was not routed.
  */
-async function armedClient(payload: unknown): Promise<Harness> {
+async function armedClient(
+  payload: unknown,
+  pagination?: Record<string, unknown>,
+): Promise<Harness> {
   const harness = await createHarness({
-    fallback: { status: 200, data: payload },
+    fallback:
+      pagination === undefined
+        ? { status: 200, data: payload }
+        : { status: 200, raw: true, data: { data: payload, pagination } },
   });
   const listed = await harness.client.listTools();
   // If this ever returns tools without outputSchema, every validation below
@@ -385,6 +391,11 @@ const RECORDED = readdirSync(PAYLOAD_DIR)
   .map((f) => f.slice(0, -5))
   .sort();
 
+const LIVE_ORDER_TOOLS = new Set([
+  "tastytrade_get_live_orders",
+  "tastytrade_get_customer_live_orders",
+]);
+
 describe("recorded sandbox payloads satisfy the advertised outputSchema", () => {
   it("has an argument set for every recorded payload", () => {
     // Otherwise a new fixture would be recorded and never validated.
@@ -393,7 +404,11 @@ describe("recorded sandbox payloads satisfy the advertised outputSchema", () => 
 
   it.each(RECORDED)("%s", async (tool) => {
     const payload = loadFixture(tool);
-    const harness = await armedClient(payload);
+    // The live-order reads accept a page only through its pagination block.
+    const harness = await armedClient(
+      payload,
+      LIVE_ORDER_TOOLS.has(tool) ? { "total-pages": 1 } : undefined,
+    );
 
     // A validation failure surfaces as a THROWN McpError from callTool, not as
     // an in-band error result, so the assertion is simply that this resolves.
@@ -1653,12 +1668,15 @@ describe("a validating client keeps the successful response", () => {
     async (status) => {
       // The reconciliation read the in-doubt-write path instructs an agent to
       // perform. One mid-flight row would fail the whole list.
-      const harness = await armedClient({
-        items: [
-          { id: 1, status: "Live" },
-          { id: 2, status },
-        ],
-      });
+      const harness = await armedClient(
+        {
+          items: [
+            { id: 1, status: "Live" },
+            { id: 2, status },
+          ],
+        },
+        { "total-pages": 1 },
+      );
       const res = await harness.client.callTool({
         name: "tastytrade_get_live_orders",
         arguments: { account_number: ACCT },
