@@ -334,6 +334,34 @@ describe("provenance is discoverable from the read side", () => {
     );
   });
 
+  /** Every `external-identifier` property declared anywhere in a schema. */
+  function identifierProperties(node: unknown, found: unknown[] = []) {
+    if (node !== null && typeof node === "object") {
+      const props = (node as { properties?: Record<string, unknown> })
+        .properties;
+      if (props && "external-identifier" in props) {
+        found.push(props["external-identifier"]);
+      }
+      for (const child of Object.values(node)) {
+        identifierProperties(child, found);
+      }
+    }
+    return found;
+  }
+
+  it.each([
+    ...ORDER_READS,
+    "tastytrade_get_complex_order",
+    "tastytrade_place_order",
+    "tastytrade_dry_run_order",
+  ])("%s lists the echoed external-identifier in its output schema", (name) => {
+    const found = identifierProperties(TOOL_METADATA[name]?.outputSchema);
+    expect(found.length).toBeGreaterThan(0);
+    for (const property of found) {
+      expect(property).toMatchObject({ type: "string" });
+    }
+  });
+
   it("names a value that matches what the builders actually send", () => {
     // The description says orders carry `tastytrade-mcp/<version>`; this is the
     // half that keeps that true if the stamp is ever renamed.

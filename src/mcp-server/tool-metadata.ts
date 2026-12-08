@@ -3089,6 +3089,13 @@ export const TOOL_METADATA: Record<string, ToolMeta> = {
               description:
                 "The validated (not placed) order preview; same Order shape as tastytrade_place_order's order.",
               additionalProperties: true,
+              properties: {
+                "external-identifier": {
+                  type: "string",
+                  description:
+                    "The external_identifier sent with the order, echoed by tastytrade; absent when none was sent; not deduplicated.",
+                },
+              },
             },
             "buying-power-effect": {
               type: "object",
@@ -4320,6 +4327,11 @@ export const TOOL_METADATA: Record<string, ToolMeta> = {
                 format: "date",
                 description: "Expiration date for GTD orders (YYYY-MM-DD).",
               },
+              "external-identifier": {
+                type: "string",
+                description:
+                  "The external_identifier sent with the order, echoed by tastytrade; absent when none was sent; not deduplicated.",
+              },
               "received-at": {
                 type: "string",
                 format: "date-time",
@@ -4614,6 +4626,11 @@ export const TOOL_METADATA: Record<string, ToolMeta> = {
                       description:
                         "Tag identifying this order's role in the strategy (e.g. 'OTOCO::trigger-order', 'OCO::order').",
                     },
+                    "external-identifier": {
+                      type: "string",
+                      description:
+                        "The external_identifier sent with the order, echoed by tastytrade; absent when none was sent; not deduplicated.",
+                    },
                     "reject-reason": {
                       type: ["string", "null"],
                       description:
@@ -4801,6 +4818,13 @@ export const TOOL_METADATA: Record<string, ToolMeta> = {
                 items: {
                   type: "object",
                   additionalProperties: true,
+                  properties: {
+                    "external-identifier": {
+                      type: "string",
+                      description:
+                        "The external_identifier sent with the order, echoed by tastytrade; absent when none was sent; not deduplicated.",
+                    },
+                  },
                 },
               },
               "related-orders": {
@@ -4883,6 +4907,13 @@ export const TOOL_METADATA: Record<string, ToolMeta> = {
           items: {
             type: "object",
             additionalProperties: true,
+            properties: {
+              "external-identifier": {
+                type: "string",
+                description:
+                  "The external_identifier sent with the order, echoed by tastytrade; absent when none was sent; not deduplicated.",
+              },
+            },
           },
         },
         "related-orders": {
