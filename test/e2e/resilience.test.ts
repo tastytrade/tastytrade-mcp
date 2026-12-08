@@ -48,6 +48,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { createHarness, callOk, callError } from "./harness.js";
 import type { Harness, Route, RouteReply } from "./harness.js";
 import { TastytradeMCPServer } from "../../src/mcp-server/index.js";
+import { TOOL_METADATA } from "../../src/mcp-server/tool-metadata.js";
 import {
   TastytradeClient,
   isMutatingRequest,
@@ -2730,13 +2731,34 @@ describe("the two unknown-outcome wordings are assigned from the real endpoint s
     "/accounts/X/orders",
     "/accounts/X/orders/X",
     "/accounts/X/complex-orders/X",
+  ])("%s names only tools that exist and are not deprecated", (endpoint) => {
+    // The wider-window read is tastytrade_search_orders. tastytrade_get_orders
+    // is its deprecated alias and says not to select it for new calls.
+    const err = inDoubtEnvelope("POST", endpoint);
+    const advice = `${err.message} ${err.hint ?? ""}`;
+    expect(err.message).toContain(
+      "tastytrade_search_orders for a wider window",
+    );
+    const named = [...new Set(advice.match(/\btastytrade_[a-z_]+/g) ?? [])];
+    expect(named.length).toBeGreaterThanOrEqual(3);
+    const unknownOrDeprecated = named.filter((tool) => {
+      const description = TOOL_METADATA[tool]?.description;
+      return description === undefined || /DEPRECATED/.test(description);
+    });
+    expect(unknownOrDeprecated).toEqual([]);
+  });
+
+  it.each([
+    "/accounts/X/orders",
+    "/accounts/X/orders/X",
+    "/accounts/X/complex-orders/X",
   ])(
     "%s counts an order as absent only after a later read of every page",
     (endpoint) => {
       // An order missing from one read is not proof that it was never accepted:
       // the read may be one page of several, or come before the broker finished
       // accepting it. tastytrade_get_live_orders reads every page itself, but
-      // tastytrade_get_orders, which the advice also names, returns one page.
+      // tastytrade_search_orders, which the advice also names, returns one page.
       const hint = inDoubtEnvelope("POST", endpoint).hint ?? "";
       const sentences = hint.split(/(?<=\.)\s+/);
 

@@ -209,7 +209,7 @@ const WRITE_OUTCOME_UNKNOWN_ORDER =
   WRITE_OUTCOME_UNKNOWN_PREFIX +
   "Do NOT resubmit it — a resubmission could duplicate the order or the cancel. " +
   "Read the live state first (tastytrade_get_live_orders for this account, or " +
-  "tastytrade_get_orders for a wider window, plus tastytrade_get_positions if a " +
+  "tastytrade_search_orders for a wider window, plus tastytrade_get_positions if a " +
   "fill is possible) and reconcile against what you find before doing anything else. " +
   "If you sent an external_identifier with tastytrade_place_order, look for an " +
   "order carrying it.";
