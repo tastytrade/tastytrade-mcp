@@ -374,13 +374,16 @@ describe("order search: tastytrade_search_orders / tastytrade_get_orders", () =>
   });
 });
 
-describe("order search: the result limit, read as the pages arrive", () => {
+describe("order lists: the result limit, read as the pages arrive", () => {
   const fixture = loadFixture("tastytrade_search_orders") as {
     items: Array<Record<string, unknown>>;
   };
   const SEARCH = `/accounts/${ACCT}/orders`;
-  const HINT =
-    "The call made no change; repeating it unchanged will give the same answer. Ask for less: a narrower start_date and end_date, a status or underlying_symbol filter, or one page at a time with page_offset and per_page.";
+  const LIVE = `/accounts/${ACCT}/orders/live`;
+  const NO_CHANGE =
+    "The call made no change; repeating it unchanged will give the same answer.";
+  const HINT = `${NO_CHANGE} Ask for less: a narrower start_date and end_date, a status or underlying_symbol filter, or one page at a time with page_offset and per_page.`;
+  const LIVE_HINT = `${NO_CHANGE} To check for a particular order, search instead: tastytrade_search_orders for one account or tastytrade_search_customer_orders across accounts, with a start_date on or before the day the order was placed and a status or underlying_symbol that narrows it, and no page_offset or per_page.`;
   const fmt = (n: number) => n.toLocaleString("en-US");
 
   /** `n` orders of the recorded shape, each with `extra` added. */
@@ -391,14 +394,21 @@ describe("order search: the result limit, read as the pages arrive", () => {
       ...extra,
     }));
 
-  /** A server holding `orders`, 200 a page, under a result limit of `limit`. */
-  async function serve(orders: unknown[], limit: number): Promise<Harness> {
+  /**
+   * A server answering `path` with `orders`, 200 a page, under a result limit
+   * of `limit`.
+   */
+  async function serve(
+    orders: unknown[],
+    limit: number,
+    path = SEARCH,
+  ): Promise<Harness> {
     process.env.TASTYTRADE_MAX_RESULT_BYTES = String(limit);
     const pages = Math.ceil(orders.length / 200);
     const harness = await createHarness({
       routes: [
         {
-          matcher: SEARCH,
+          matcher: path,
           method: "GET",
           reply: (req) => {
             const offset = Number(req.params["page-offset"] ?? 0);
@@ -424,10 +434,16 @@ describe("order search: the result limit, read as the pages arrive", () => {
     return harness;
   }
 
-  async function searchAll(harness: Harness) {
+  async function readWhole(
+    harness: Harness,
+    name = "tastytrade_search_orders",
+  ) {
     return (await harness.client.callTool({
-      name: "tastytrade_search_orders",
-      arguments: { account_number: ACCT, start_date: "2026-01-01" },
+      name,
+      arguments:
+        name === "tastytrade_search_orders"
+          ? { account_number: ACCT, start_date: "2026-01-01" }
+          : { account_number: ACCT },
     })) as {
       isError?: boolean;
       structuredContent?: unknown;
@@ -435,8 +451,8 @@ describe("order search: the result limit, read as the pages arrive", () => {
     };
   }
 
-  const searches = (harness: Harness) =>
-    harness.requests.filter((r) => r.url === SEARCH).length;
+  const searches = (harness: Harness, path = SEARCH) =>
+    harness.requests.filter((r) => r.url === path).length;
 
   it("refuses a search over the node budget with a coded error, not a cut-short list, when the byte limit is raised", async () => {
     // 600 orders on three pages, each carrying 500 more values: page 0 holds
@@ -446,7 +462,7 @@ describe("order search: the result limit, read as the pages arrive", () => {
       ordersOf(600, { filler: new Array<number>(500).fill(0) }),
       64 * 1024 * 1024,
     );
-    const res = await searchAll(h);
+    const res = await readWhole(h);
     expect(res.isError).toBe(true);
     expect(res.structuredContent).toBeUndefined();
     const err = JSON.parse(res.content[0].text) as Record<string, unknown>;
@@ -469,14 +485,14 @@ describe("order search: the result limit, read as the pages arrive", () => {
     const exact = Buffer.byteLength(JSON.stringify(whole), "utf8");
 
     h = await serve(orders, exact);
-    const fits = await searchAll(h);
+    const fits = await readWhole(h);
     expect(fits.isError).toBeFalsy();
     expect(fits.structuredContent).toEqual(whole);
     await h.close();
     _resetRateLimitsForTest();
 
     h = await serve(orders, exact - 1);
-    const err = JSON.parse((await searchAll(h)).content[0].text) as Record<
+    const err = JSON.parse((await readWhole(h)).content[0].text) as Record<
       string,
       unknown
     >;
@@ -485,6 +501,52 @@ describe("order search: the result limit, read as the pages arrive", () => {
     expect(err).toMatchObject({ code: "result_too_large", hint: HINT });
     expect(err.message).toBe(
       `${SEARCH} has 250 orders on 2 pages, and a result holding the 250 on pages 0 to 1 already comes to ${fmt(exact)} bytes as compact JSON, over the ${fmt(exact - 1)}-byte limit for one tool result set by TASTYTRADE_MAX_RESULT_BYTES. No partial list is returned. No state was changed.`,
+    );
+  });
+
+  it("refuses today's orders over the node budget instead of returning them cut short, when the byte limit is raised", async () => {
+    // The same 600 heavy orders: as a bare array, page 0 holds about 106,000
+    // values and pages 0 and 1 about 212,000.
+    h = await serve(
+      ordersOf(600, { filler: new Array<number>(500).fill(0) }),
+      64 * 1024 * 1024,
+      LIVE,
+    );
+    const res = await readWhole(h, "tastytrade_get_live_orders");
+    expect(res.isError).toBe(true);
+    const err = JSON.parse(res.content[0].text) as Record<string, unknown>;
+    expect(err).toMatchObject({
+      code: "result_too_large",
+      retryable: false,
+      hint: LIVE_HINT,
+    });
+    expect(err.message).toMatch(
+      new RegExp(
+        `^${LIVE} has 600 live orders on 3 pages, and a result holding the 400 on pages 0 to 1 already comes to [0-9,]+ JSON values, over the 200,000 one tool result can carry\\. The remaining pages were not read`,
+      ),
+    );
+    expect(searches(h, LIVE)).toBe(2);
+  });
+
+  it("returns today's orders at exactly the byte limit, and refuses them from the pages one byte under", async () => {
+    // Today's orders come back as a bare array, and are measured as one.
+    const orders = ordersOf(250);
+    const exact = Buffer.byteLength(JSON.stringify(orders), "utf8");
+
+    h = await serve(orders, exact, LIVE);
+    const fits = await readWhole(h, "tastytrade_get_live_orders");
+    expect(fits.isError).toBeFalsy();
+    expect(JSON.parse(fits.content[0].text)).toEqual(orders);
+    await h.close();
+    _resetRateLimitsForTest();
+
+    h = await serve(orders, exact - 1, LIVE);
+    const err = JSON.parse(
+      (await readWhole(h, "tastytrade_get_live_orders")).content[0].text,
+    ) as Record<string, unknown>;
+    expect(err).toMatchObject({ code: "result_too_large", hint: LIVE_HINT });
+    expect(err.message).toBe(
+      `${LIVE} has 250 live orders on 2 pages, and a result holding the 250 on pages 0 to 1 already comes to ${fmt(exact)} bytes as compact JSON, over the ${fmt(exact - 1)}-byte limit for one tool result set by TASTYTRADE_MAX_RESULT_BYTES. No partial list is returned. No state was changed.`,
     );
   });
 });

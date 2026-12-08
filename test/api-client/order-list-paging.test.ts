@@ -667,8 +667,90 @@ describe("the result limit, read as the pages arrive", () => {
       hint: `${NO_CHANGE} ${LIVE_COMPLEX_INSTEAD}`,
     });
     expect(err.message).toBe(
-      `The tastytrade API answered ${LIVE_COMPLEX_PATH} with 10 complex orders in one response, holding 501 JSON values, over the 500 one tool result can carry. No partial list is returned and no state was changed.`,
+      `${LIVE_COMPLEX_PATH} has 10 complex orders on 1 page, and a result holding the 10 on page 0 already comes to 501 JSON values, over the 500 one tool result can carry. No partial list is returned. No state was changed.`,
     );
     expect(seen).toHaveLength(1);
+  });
+
+  describe("on today's orders", () => {
+    const LIVE_PATH = `/accounts/${ACCOUNT}/orders/live`;
+    const LIVE_TOO_LARGE = `${NO_CHANGE} To check for a particular order, search instead: tastytrade_search_orders for one account or tastytrade_search_customer_orders across accounts, with a start_date on or before the day the order was placed and a status or underlying_symbol that narrows it, and no page_offset or per_page.`;
+    /** The compact-JSON bytes of `rows` as a bare array, as they come back. */
+    const bareBytes = (rows: unknown[]) =>
+      Buffer.byteLength(JSON.stringify(rows), "utf8");
+
+    it("stops at the page whose orders pass the node budget, counting the bare array", async () => {
+      const all = wideRows(535);
+      // The array, then 50 values a row; the bounding walk agrees.
+      const exact = 1 + 535 * 50;
+      const dropped = (budget: number) =>
+        boundedDeep(all, { nodeBudget: budget }).tally.nodesDroppedByBudget;
+      expect([dropped(exact), dropped(exact - 1) > 0]).toEqual([0, true]);
+
+      const fits = listServer(all, 535, { bytes: BIG, nodes: exact });
+      expect(await fits.client.getLiveOrders(ACCOUNT)).toEqual(all);
+
+      const limit = 1 + 400 * 50 - 1;
+      const { client, seen } = listServer(all, 535, {
+        bytes: BIG,
+        nodes: limit,
+      });
+      const err = await errorOf(client.getLiveOrders(ACCOUNT));
+      expect(err).toMatchObject({
+        code: "result_too_large",
+        retryable: false,
+        hint: LIVE_TOO_LARGE,
+      });
+      expect(err.message).toBe(
+        `${LIVE_PATH} has 535 live orders on 3 pages, and a result holding the 400 on pages 0 to 1 already comes to 20,001 JSON values, over the 20,000 one tool result can carry. The remaining pages were not read, and no partial list is returned. No state was changed.`,
+      );
+      expect(offsets(seen)).toEqual([0, 1]);
+    });
+
+    it("returns them at exactly the byte limit, and refuses them one byte under", async () => {
+      const all = orderRows(535);
+      const exact = bareBytes(all);
+      const fits = listServer(all, 535, { bytes: exact, nodes: BIG });
+      expect(await fits.client.getLiveOrders(ACCOUNT)).toEqual(all);
+      const over = listServer(all, 535, { bytes: exact - 1, nodes: BIG });
+      const err = await errorOf(over.client.getLiveOrders(ACCOUNT));
+      expect(err.code).toBe("result_too_large");
+      expect(err.message).toBe(
+        `${LIVE_PATH} has 535 live orders on 3 pages, and a result holding the 535 on pages 0 to 2 already comes to ${fmt(exact)} bytes as compact JSON, over the ${fmt(exact - 1)}-byte limit for one tool result set by TASTYTRADE_MAX_RESULT_BYTES. No partial list is returned. No state was changed.`,
+      );
+      expect(offsets(over.seen)).toEqual([0, 1, 2]);
+    });
+
+    it("measures the one response the customer endpoint sends before 20261012", async () => {
+      const previous = process.env.TASTYTRADE_ACCEPT_VERSION;
+      process.env.TASTYTRADE_ACCEPT_VERSION = "20250813";
+      try {
+        const rows = orderRows(300);
+        const exact = bareBytes(rows);
+        const answer = () => ({ data: { items: rows } });
+        const fits = recordingClient(answer, { bytes: exact, nodes: BIG });
+        expect(await fits.client.getCustomerLiveOrders("me")).toEqual(rows);
+        const { client, seen } = recordingClient(answer, {
+          bytes: exact - 1,
+          nodes: BIG,
+        });
+        const err = await errorOf(client.getCustomerLiveOrders("me"));
+        expect(err).toMatchObject({
+          code: "result_too_large",
+          retryable: false,
+          hint: LIVE_TOO_LARGE,
+        });
+        expect(err.message).toBe(
+          `/customers/me/orders/live has 300 live orders on 1 page, and a result holding the 300 on page 0 already comes to ${fmt(exact)} bytes as compact JSON, over the ${fmt(exact - 1)}-byte limit for one tool result set by TASTYTRADE_MAX_RESULT_BYTES. No partial list is returned. No state was changed.`,
+        );
+        // One request, and no re-read.
+        expect(seen).toHaveLength(1);
+        expect(params(seen[0])).toEqual({});
+      } finally {
+        if (previous === undefined)
+          delete process.env.TASTYTRADE_ACCEPT_VERSION;
+        else process.env.TASTYTRADE_ACCEPT_VERSION = previous;
+      }
+    });
   });
 });

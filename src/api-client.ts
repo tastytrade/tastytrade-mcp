@@ -836,17 +836,29 @@ interface OrderListKind {
   orders: string;
   list: string;
   hint: string;
+  /** The hint for a list too large for one tool result. */
+  tooLarge: string;
   /**
-   * The hint for a list too large for one tool result. When set, the read is
-   * measured against the client's result limit; the live-order reads are not.
+   * The result a read of the whole list returns, with no orders in it: the
+   * bare array for the live reads, the object with its totals for the rest.
+   * The orders read are measured inside it.
    */
-  tooLarge?: string;
+  shell: (totalItems: number) => unknown;
 }
+
+const bareList = () => [];
+const listWithTotals = (totalItems: number) => ({
+  items: [],
+  complete: true,
+  total_items: totalItems,
+});
 
 const LIVE_ORDER_LIST: OrderListKind = {
   orders: "live orders",
   list: "live order list",
   hint: LIVE_ORDERS_INCOMPLETE_HINT,
+  tooLarge: `${READ_REFUSAL_LEAD} To check for a particular order, search instead: tastytrade_search_orders for one account or tastytrade_search_customer_orders across accounts, with a start_date on or before the day the order was placed and a status or underlying_symbol that narrows it, and no page_offset or per_page.`,
+  shell: bareList,
 };
 
 const SEARCHED_ORDER_LIST: OrderListKind = {
@@ -854,6 +866,7 @@ const SEARCHED_ORDER_LIST: OrderListKind = {
   list: "order list",
   hint: SEARCH_INCOMPLETE_HINT,
   tooLarge: `${READ_REFUSAL_LEAD} ${ORDER_SEARCH_CAP_HINT}`,
+  shell: listWithTotals,
 };
 
 const COMPLEX_ORDER_LIST: OrderListKind = {
@@ -861,6 +874,7 @@ const COMPLEX_ORDER_LIST: OrderListKind = {
   list: "complex order list",
   hint: COMPLEX_INCOMPLETE_HINT,
   tooLarge: `${READ_REFUSAL_LEAD} ${COMPLEX_ORDERS_CAP_HINT}`,
+  shell: listWithTotals,
 };
 
 const LIVE_COMPLEX_ORDER_LIST: OrderListKind = {
@@ -868,6 +882,7 @@ const LIVE_COMPLEX_ORDER_LIST: OrderListKind = {
   list: "complex order list",
   hint: LIVE_COMPLEX_INCOMPLETE_HINT,
   tooLarge: `${READ_REFUSAL_LEAD} ${LIVE_COMPLEX_INSTEAD}`,
+  shell: bareList,
 };
 
 function orderListUnreadable(kind: OrderListKind, message: string) {
@@ -931,12 +946,11 @@ function overLimit(
 }
 
 /**
- * The size of a full order-list result, `{items, complete: true,
- * total_items}`, as its orders arrive: compact-JSON bytes as the result limit
- * counts them, and JSON values as the node budget counts them. The function
- * it returns takes each page's orders and refuses, as result_too_large, once
- * the orders read so far already make a result over `limit`, so no further
- * page is read.
+ * The size of a whole-list result (`kind.shell` holding the orders) as its
+ * orders arrive: compact-JSON bytes as the result limit counts them, and JSON
+ * values as the node budget counts them. The function it returns takes each
+ * page's orders and refuses, as result_too_large, once the orders read so far
+ * already make a result over `limit`, so no further page is read.
  */
 function fullReadSize(path: string, kind: OrderListKind, limit: ResultLimit) {
   let count = 0;
@@ -948,14 +962,14 @@ function fullReadSize(path: string, kind: OrderListKind, limit: ResultLimit) {
       rowValues += jsonValueCount(row);
     }
     count += rows.length;
-    const shell = { items: [], complete: true, total_items: totalItems };
-    // Rows are joined by one comma each inside the items array.
+    const shell = kind.shell(totalItems);
+    // Rows are joined by one comma each inside the shell's array.
     const bytes = compactJsonBytes(shell) + rowBytes + Math.max(0, count - 1);
     const over = overLimit(bytes, jsonValueCount(shell) + rowValues, limit);
     if (over === undefined) return;
     const where = read === 1 ? "page 0" : `pages 0 to ${read - 1}`;
     throw orderListTooLarge(
-      kind.tooLarge ?? kind.hint,
+      kind.tooLarge,
       `${path} has ${totalItems} ${kind.orders} on ${pages} ${pages === 1 ? "page" : "pages"}, and a result holding the ${count} on ${where} already comes to ${over}. ${read < pages ? "The remaining pages were not read, and no" : "No"} partial list is returned. No state was changed.`,
     );
   };
@@ -1184,7 +1198,7 @@ function zeroPagesContradiction(
  * twice is reported as repeated. The pass ends at the last page the totals
  * name; an empty page before it, orders on a page 0 whose total-pages is 0,
  * or a count of orders that differs from `total-items`, is a contradiction.
- * With a `limit`, each page that agrees with page 0's totals is measured
+ * Each page that agrees with page 0's totals is measured against `limit`
  * (see fullReadSize), and a pass whose orders already make a result over it
  * is refused as result_too_large before the next page is requested.
  */
@@ -1192,12 +1206,12 @@ async function readOrderPagesOnce(
   path: string,
   fetchPage: (pageOffset: number) => Promise<LiveOrderPage>,
   kind: OrderListKind,
-  limit?: ResultLimit,
+  limit: ResultLimit,
 ): Promise<LiveOrderPass> {
   const items: unknown[] = [];
   const seenOn = new Map<string, number>();
   const pages: unknown[] = [];
-  const measure = limit && fullReadSize(path, kind, limit);
+  const measure = fullReadSize(path, kind, limit);
   let first: LiveOrderPage["paging"];
   for (let pageOffset = 0; pageOffset < MAX_ORDER_PAGES; pageOffset++) {
     const page = await fetchPage(pageOffset);
@@ -1230,7 +1244,7 @@ async function readOrderPagesOnce(
         `page ${pageOffset} came with total-items ${paging.totalItems} and total-pages ${paging.totalPages}, but page 0 with total-items ${first.totalItems} and total-pages ${first.totalPages}`,
       );
     }
-    measure?.(
+    measure(
       page.rows,
       paging.totalItems ?? 0,
       pageOffset + 1,
@@ -2512,16 +2526,15 @@ export class TastytradeClient {
    * finds the list moved, its orders disagreeing with their totals, or a page
    * holding an order twice (see readOrderPagesOnce), starts again from page 0,
    * up to LIVE_ORDER_READ_ATTEMPTS passes (see readOrdersUntilComplete).
-   * A kind with a `tooLarge` hint is also read against the result limit, and
-   * refused as result_too_large as soon as the orders read cannot fit in one
-   * tool result. Every request after the first is billed as upstream call debt.
+   * The pages are also read against the result limit, and refused as
+   * result_too_large as soon as the orders read cannot fit in one tool
+   * result. Every request after the first is billed as upstream call debt.
    */
   private async getAllOrderPages(
     path: string,
     params: Record<string, unknown>,
     kind: OrderListKind,
   ): Promise<unknown[]> {
-    const limit = kind.tooLarge === undefined ? undefined : this.resultLimit;
     let requests = 0;
     const fetchPage = async (pageOffset: number) => {
       if (requests++ > 0) chargeUpstreamCallDebt();
@@ -2541,7 +2554,7 @@ export class TastytradeClient {
     };
     return readOrdersUntilComplete(
       path,
-      () => readOrderPagesOnce(path, fetchPage, kind, limit),
+      () => readOrderPagesOnce(path, fetchPage, kind, this.resultLimit),
       kind,
     );
   }
@@ -2632,9 +2645,9 @@ export class TastytradeClient {
    * it, the most the paged read returns. When a block is sent, its
    * `total-pages` of 0 or `total-items` must agree with the orders returned.
    * A response where they do not, or that holds the same order twice, is read
-   * again, as the paged read is. For a kind with a `tooLarge` hint, a list
-   * holding more JSON values than the node budget is a result_too_large.
-   * Every request after the first is billed as upstream call debt.
+   * again, as the paged read is. A response too large for one tool result,
+   * measured as the paged read's pages are, is a result_too_large. Every
+   * request after the first is billed as upstream call debt.
    */
   private async getUnpagedOrders(
     path: string,
@@ -2667,16 +2680,13 @@ export class TastytradeClient {
             `${path} has ${page.paging?.totalItems} ${kind.orders}, more than the ${MAX_ORDERS_READ} this server reads; refusing to return a partial list. No state was changed.`,
           );
         }
-        // As on a one-page read: the bytes are checked on every read result,
-        // but the node budget would cut the list short, so it is checked here.
-        const values =
-          kind.tooLarge === undefined ? 0 : jsonValueCount(page.rows);
-        if (kind.tooLarge !== undefined && values > this.resultLimit.nodes) {
-          throw orderListTooLarge(
-            kind.tooLarge,
-            `The tastytrade API answered ${path} with ${page.rows.length} ${kind.orders} in one response, holding ${valuesOver(values, this.resultLimit)}. No partial list is returned and no state was changed.`,
-          );
-        }
+        // The one response is the one page, measured as the paged read's are.
+        fullReadSize(path, kind, this.resultLimit)(
+          page.rows,
+          page.rows.length,
+          1,
+          1,
+        );
         const repeat = repeatedId(page.ids);
         if (repeat !== undefined) {
           return { repeated: `order ${repeat} twice in one response` };
