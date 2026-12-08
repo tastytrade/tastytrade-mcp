@@ -2709,6 +2709,61 @@ describe("the two unknown-outcome wordings are assigned from the real endpoint s
     expect(advice).not.toMatch(/routes no order/i);
   });
 
+  it.each([
+    "/accounts/X/orders",
+    "/accounts/X/orders/X",
+    "/accounts/X/complex-orders/X",
+  ])(
+    "%s names the identifier only as one sent with place_order",
+    (endpoint) => {
+      // Only tastytrade_place_order sends an identifier, so the advice must not
+      // send an agent looking for one on an order no route could have tagged.
+      const SENTENCE =
+        "If you sent an external_identifier with tastytrade_place_order, look for an order carrying it.";
+      const err = inDoubtEnvelope("POST", endpoint);
+      expect(err.message).toContain(SENTENCE);
+      expect(err.hint ?? "").toContain(SENTENCE);
+    },
+  );
+
+  it.each([
+    "/accounts/X/orders",
+    "/accounts/X/orders/X",
+    "/accounts/X/complex-orders/X",
+  ])(
+    "%s counts an order as absent only after a later read of every page",
+    (endpoint) => {
+      // An order missing from one read is not proof that it was never accepted:
+      // the read may be one page of several, or come before the broker finished
+      // accepting it. tastytrade_get_live_orders reads every page itself, but
+      // tastytrade_get_orders, which the advice also names, returns one page.
+      const hint = inDoubtEnvelope("POST", endpoint).hint ?? "";
+      const sentences = hint.split(/(?<=\.)\s+/);
+
+      const condition = sentences.filter((s) => /absent only when/.test(s));
+      expect(condition).toHaveLength(1);
+      expect(condition[0]).toMatch(/a read taken later, not immediately/);
+      expect(condition[0]).toMatch(/covers every page of results/);
+
+      // Every sentence that lets the order be treated as never accepted, or
+      // placed again, depends on that read.
+      const verdicts = sentences.filter((s) =>
+        /never accepted|placed again/.test(s),
+      );
+      expect(verdicts.length).toBeGreaterThan(0);
+      for (const verdict of verdicts) expect(verdict).toMatch(/such a read/);
+      expect(sentences.indexOf(condition[0])).toBeLessThan(
+        sentences.indexOf(verdicts[0]),
+      );
+
+      // A resubmission after a confirmed absence keeps the same identifier, so a
+      // late first order and its replacement can still be matched up.
+      expect(hint).toMatch(
+        /If you sent an external_identifier, reuse the same one when you place it again/,
+      );
+    },
+  );
+
   it.each(Object.keys(CREATES_NOTHING))(
     "%s raises no doubt to advise about",
     (endpoint) => {
