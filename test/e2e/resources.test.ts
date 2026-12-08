@@ -577,8 +577,25 @@ describe("every registered template is readable over the protocol", () => {
     //
     // The fallback carries `items` because most of these run through client
     // methods that unwrap `.data.data.items` with no default. A bare `{}` is
-    // the undefined-body case, pinned on its own further down.
-    h = await createHarness({ fallback: { data: { items: [] } } });
+    // the undefined-body case, pinned on its own further down. The live-order
+    // read accepts a page only through its pagination block, which the API
+    // sends with an empty list too.
+    h = await createHarness({
+      fallback: { data: { items: [] } },
+      routes: [
+        {
+          matcher: "/accounts/5WX00001/orders/live",
+          method: "GET",
+          reply: {
+            raw: true,
+            data: {
+              data: { items: [] },
+              pagination: { "total-items": 0, "total-pages": 0 },
+            },
+          },
+        },
+      ],
+    });
 
     for (const t of TEMPLATE_CASES) {
       // Full buckets per iteration. Several of these templates spend the same
@@ -792,7 +809,16 @@ describe("resources/read: today's orders", () => {
         {
           matcher: "/accounts/5WX00001/orders/live",
           method: "GET",
-          reply: { data: fixture },
+          reply: {
+            raw: true,
+            data: {
+              data: fixture,
+              pagination: {
+                "total-pages": 1,
+                "total-items": fixture.items.length,
+              },
+            },
+          },
         },
       ],
     });

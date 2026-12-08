@@ -103,8 +103,10 @@ export const UNCHARGED_RATE_KEYS: readonly RateKey[] = [];
  *     trading-status GET (`trading_status`) before every live submit.
  *   - src/mcp-server/index.ts — every `resources/read` request beyond the first.
  *   - src/api-client.ts — the two watchlist symbol methods, whose GET-modify-PUT
- *     is two broker requests for one `tools/call`. Both UNKEYED: /watchlists has
- *     no published ceiling.
+ *     is two broker requests for one `tools/call`, and the two live-order reads
+ *     (`getAllLiveOrderPages` and `getUnpagedLiveOrders`), which page and re-read
+ *     `/orders/live`. All UNKEYED: neither /watchlists nor /orders/live has a
+ *     published ceiling.
  *
  * That every multi-request client method carries a debt per request past the
  * first is asserted in test/e2e/rate-limits.test.ts from a DERIVED list, not an

@@ -1477,7 +1477,7 @@ function buildCustomerOrderToolDefs(): Tool[] {
       name: "tastytrade_get_customer_live_orders",
       description:
         "Today's customer-level orders at GET /customers/me/orders/live. " +
-        "'Live' here means 'placed today (any status)' — NOT 'currently working' (a common confusion point per docs). " +
+        "'Live' here means 'created or updated today (any status), plus older GTC orders still working' — NOT only currently-working orders (a common confusion point per docs). " +
         "The customer is always the authenticated one — there is no customer_id argument.",
       inputSchema: {
         type: "object",
@@ -4395,7 +4395,9 @@ export class TastytradeMCPServer {
       ...buildSearchOrdersToolDefs(),
       {
         name: "tastytrade_get_live_orders",
-        description: "Get all live (working) orders for an account",
+        description:
+          "Today's orders for an account at GET /accounts/{n}/orders/live: every order created or " +
+          "updated today (any status), plus older GTC orders still working — NOT only currently-working orders.",
         inputSchema: {
           type: "object",
           properties: {
