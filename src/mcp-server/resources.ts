@@ -37,6 +37,7 @@ import {
 import { STREAMING_REFERENCE_MD } from "../resources/static/streaming-reference.js";
 import { SYMBOLOGY_REFERENCE_MD } from "../resources/static/symbology-reference.js";
 import { ORDER_FLOW_REFERENCE_MD } from "../resources/static/order-flow-reference.js";
+import { PYTHON_SDK_REFERENCE_MD } from "../resources/static/python-sdk-reference.js";
 
 export interface StaticResource {
   uri: string;
@@ -78,6 +79,14 @@ export interface ResourceTemplate {
 }
 
 export const STATIC_RESOURCES: StaticResource[] = [
+  {
+    uri: "tastytrade://python-sdk-reference",
+    name: "Python SDK strategy reference",
+    description:
+      "Python SDK strategy workflow, paper testing, order lifecycle, and documentation sources.",
+    mimeType: "text/markdown",
+    text: () => PYTHON_SDK_REFERENCE_MD,
+  },
   {
     uri: "tastytrade://streaming-reference",
     name: "Streaming reference",

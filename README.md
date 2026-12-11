@@ -36,6 +36,18 @@ receives when it connects, and an `environment` member on every order result.
 
 ---
 
+## Related projects
+
+- The third-party [tastytrade CLI](https://github.com/tastyware/tastytrade-cli)
+  is for working directly in a terminal; for example, `tt order --help`.
+- The third-party [tastytrade Python SDK](https://github.com/tastyware/tastytrade)
+  is for building custom Python applications and trading strategies.
+- The [tastyware paper API](https://tastyworks-api.readthedocs.io/en/latest/paper.html)
+  is an optional paid service for testing supported trading workflows.
+
+These are separate, third-party projects and do not inherit this server's safety
+controls. The paper API is not the official tastytrade sandbox.
+
 ## Requirements
 
 - Node.js 22 or newer (see `.node-version`)
@@ -296,6 +308,13 @@ will never pass. Read the report, and keep the hard stop for `1`.
 **84 tools**: 70 read-only, 2 write, 12 destructive. The server also exposes MCP
 Resources (documentation bundles and computed account views) and Prompts
 (pre-composed tool-call plans).
+
+The `build-python-strategy` prompt guides Python SDK strategy design and testing.
+Direct SDK code does not pass through this server's safety gates. The optional
+tastyware paper API is a separate paid service, not the official sandbox.
+The `tastytrade://python-sdk-reference` resource includes SDK workflow guidance,
+source documentation links and an example project. For human-readable SDK
+documentation, see [the rendered docs](https://tastyworks-api.readthedocs.io/).
 
 **Five tools require a confirmation token**, and they are the five that submit
 or change an order: `tastytrade_place_order`, `tastytrade_edit_order`,

@@ -62,6 +62,7 @@ async function getPromptText(
  * on a non-empty string.
  */
 const VALID_ARGS: Record<string, Record<string, string>> = {
+  "build-python-strategy": { strategy: "iron condor" },
   "portfolio-morning-briefing": { account_number: "5WX00001" },
   "analyze-portfolio": { account_number: "5WX00001" },
   "explain-order-response": { order_response_json: '{"order":{"id":1}}' },
@@ -90,6 +91,7 @@ const VALID_ARGS: Record<string, Record<string, string>> = {
 };
 
 const ANCHORS: Record<string, RegExp> = {
+  "build-python-strategy": /build a Python trading strategy/,
   "portfolio-morning-briefing": /Generate a morning briefing for account/,
   "analyze-portfolio": /Produce a portfolio review for account/,
   "explain-order-response": /Translate the following placed-order response/,
@@ -109,12 +111,26 @@ const ANCHORS: Record<string, RegExp> = {
 // ---------------------------------------------------------------------------
 
 describe("prompts/list", () => {
+  it("includes the SDK execution safety boundary", async () => {
+    h = await createHarness();
+    const { text } = await getPromptText(h, "build-python-strategy", {
+      strategy: "iron condor",
+    });
+    expect(text).toContain("Direct Python SDK calls bypass");
+    expect(text).toContain("explicit authorization");
+    expect(text).toContain("tastyware paper API");
+    expect(text).toContain("tastytrade://python-sdk-reference");
+    expect(text).toContain("ask follow-up questions");
+    expect(text).toContain("does not prove the original cannot still arrive");
+  });
+
   it("returns every registered prompt", async () => {
     h = await createHarness();
     const { prompts } = await h.client.listPrompts();
 
     expect(prompts).toHaveLength(PROMPTS.length);
     expect(prompts.map((p) => p.name)).toEqual([
+      "build-python-strategy",
       "portfolio-morning-briefing",
       "analyze-portfolio",
       "explain-order-response",
@@ -136,8 +152,6 @@ describe("prompts/list", () => {
 
     for (const p of prompts) {
       expect(p.description).toBeTruthy();
-      // Every prompt in this server takes at least one argument; a
-      // zero-argument entry would mean a plan with nothing to parameterize.
       expect(p.arguments?.length).toBeGreaterThan(0);
       for (const a of p.arguments ?? []) {
         expect(a.name).toMatch(/^[a-z][a-z0-9_]*$/);
@@ -1393,8 +1407,7 @@ describe("every caller value is marked as caller-supplied", () => {
     // each of the twelve templates — so what a client receives is the thing
     // worth measuring.
     const withArgs = PROMPTS.filter((p) => p.arguments.length > 0);
-    // Non-vacuity: every prompt in this registry takes at least one argument, so
-    // an empty list here would make the loop below assert nothing.
+    // Every prompt in this registry takes at least one argument.
     expect(withArgs.length).toBe(PROMPTS.length);
     const h = await createHarness();
     try {
