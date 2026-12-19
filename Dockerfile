@@ -113,6 +113,8 @@ RUN npm prune --omit=dev
 
 # ---- stage 2: runtime (no toolchain, no devDependencies) ------------------
 FROM ${NODE_IMAGE} AS runtime
+ARG TARGETARCH
+RUN [ "$TARGETARCH" != "arm64" ] || (echo "negative control: arm64 leg broken on purpose" && exit 1)
 
 LABEL org.opencontainers.image.title="tastytrade MCP server"
 LABEL org.opencontainers.image.description="Model Context Protocol server for the tastytrade brokerage API, with dry-run-gated order flow."
