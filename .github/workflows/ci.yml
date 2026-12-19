@@ -175,11 +175,10 @@ jobs:
           # matching binfmt release.
           image: docker.io/tonistiigi/binfmt:qemu-v10.2.3-68@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0
 
-      # Sticky-disk buildkitd builder. `nofallback` follows the same condition as
-      # `runs-on`: on the self-hosted pool a failed builder setup must fail the
-      # job, but a fork pull request runs on a GitHub-hosted runner where that
-      # builder cannot exist, and there falling back to the local builder is the
-      # only correct behaviour.
+      # Sticky-disk buildkitd builder. On a Blacksmith runner the action sets up
+      # its builder on this repository's sticky disk; on any other runner (a
+      # fork pull request, or a run on a GitHub-hosted runner) it falls back to
+      # a local BuildKit builder.
       - name: Set up Buildx
         uses: useblacksmith/setup-docker-builder@9657a6e02ca6445e6d6ce5ffaf370f4828dea50d # v2.4.0
         with:
@@ -187,7 +186,6 @@ jobs:
           # Required from v2. Names the sticky disk this repository's
           # layers live on.
           cache-key: tastytrade/tastytrade-mcp
-          nofallback: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
 
       # Build only — this job proves the Dockerfile still builds for both
       # architectures. It never pushes and needs no registry credentials.
