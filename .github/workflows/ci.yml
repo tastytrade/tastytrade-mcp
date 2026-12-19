@@ -134,72 +134,69 @@ jobs:
       - name: Quality gate
         run: ./build.sh
 
-  docker:
-    name: Docker image (linux/amd64 + linux/arm64)
-    # Trusted code runs on the self-hosted pool; untrusted code never does.
-    #
-    # A pull request whose head repository is THIS repository can only have been
-    # created by someone with push access — an org owner, a repository admin, or
-    # an invited collaborator. A fork pull request can be opened by anyone, so its
-    # code runs on GitHub-hosted runners, where a hostile workflow spends nothing
-    # of ours and reaches nothing of ours. `push` events are our own code by
-    # definition.
-    #
-    # The label lives in the TRUSTED_RUNNER repository variable rather than here,
-    # so the pool can be resized, renamed or retired without editing this file —
-    # and so this workflow behaves correctly while the variable is unset: every
-    # branch of the expression then evaluates to the GitHub-hosted runner.
-    runs-on: >-
-      ${{ (github.event_name != 'pull_request'
-           || github.event.pull_request.head.repo.full_name == github.repository)
-          && (vars.TRUSTED_RUNNER || 'ubuntu-latest')
-          || 'ubuntu-latest' }}
+  # One leg per published architecture, each built natively on a GitHub-hosted
+  # runner: linux/amd64 on `ubuntu-latest`, linux/arm64 on `ubuntu-24.04-arm`.
+  # Both are free for a public repository. No leg uses QEMU: the earlier
+  # single-job form built arm64 under emulation on an amd64 runner from a cold
+  # cache and passed its 30-minute timeout (the cache is written only at the end
+  # of a build, so a cancelled run never warms it).
+  #
+  # These legs do not read TRUSTED_RUNNER. The image build needs nothing of ours,
+  # so pushes, same-repository PRs and fork PRs all run on the same free runners.
+  docker-build:
+    name: Docker build (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-latest
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      # QEMU provides the arm64 emulation that lets one amd64 runner build
-      # both published architectures.
-      #
       # Pinned by commit SHA, not by major tag, with no exceptions: the
       # repository rejects a tag-pinned action at runtime.
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
-        with:
-          # The action's default image is tonistiigi/binfmt:latest, which runs
-          # privileged, so it is pinned by tag and digest too. Dependabot does
-          # not update this input: bump it by hand, taking the digest from the
-          # matching binfmt release.
-          image: docker.io/tonistiigi/binfmt:qemu-v10.2.3-68@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0
-
-      # Sticky-disk buildkitd builder. On a Blacksmith runner the action sets up
-      # its builder on this repository's sticky disk; on any other runner (a
-      # fork pull request, or a run on a GitHub-hosted runner) it falls back to
-      # a local BuildKit builder.
       - name: Set up Buildx
-        uses: useblacksmith/setup-docker-builder@9657a6e02ca6445e6d6ce5ffaf370f4828dea50d # v2.4.0
-        with:
-          platforms: linux/amd64,linux/arm64
-          # Required from v2. Names the sticky disk this repository's
-          # layers live on.
-          cache-key: tastytrade/tastytrade-mcp
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      # Build only — this job proves the Dockerfile still builds for both
-      # architectures. It never pushes and needs no registry credentials.
+      # Build only: this job proves the Dockerfile still builds for the leg's
+      # architecture. It never pushes and needs no registry credentials.
+      #
+      # The GitHub Actions cache is scoped per platform so the two legs never
+      # overwrite each other's layers. It is scoped per branch with fallback to
+      # the default branch, so a pull request reuses main's layers and only
+      # rebuilds what it changed.
       - name: Build image (no push)
-        uses: useblacksmith/build-push-action@9b0579bbec7a6cad2f171596c57e7ac1e7658850 # v2.3.0
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
-          platforms: linux/amd64,linux/arm64
+          platforms: ${{ matrix.platform }}
           push: false
-          # Without these, every run rebuilds both architectures from scratch,
-          # and the linux/arm64 half runs under QEMU emulation. That is the
-          # difference between a two-minute job and a seventeen-minute one, on
-          # the same commit. The GitHub Actions cache backend is scoped per
-          # branch with fallback to the default branch, so a pull request reuses
-          # main's layers and only rebuilds what it changed.
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=${{ matrix.platform }}
+          cache-to: type=gha,scope=${{ matrix.platform }},mode=max
+
+  # The required status check. The repository ruleset requires a check named
+  # exactly "Docker image (linux/amd64 + linux/arm64)", so this job keeps that
+  # name and reports one result for both legs. `always()` makes it run (and fail)
+  # when a leg fails or is cancelled; without it a failed leg would leave this
+  # job skipped, and a skipped required check can read as passing.
+  docker:
+    name: Docker image (linux/amd64 + linux/arm64)
+    needs: docker-build
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require every Docker leg to succeed
+        env:
+          RESULT: ${{ needs.docker-build.result }}
+        run: |
+          echo "docker-build result: ${RESULT}"
+          test "${RESULT}" = "success"
