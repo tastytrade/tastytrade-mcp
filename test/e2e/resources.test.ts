@@ -101,6 +101,7 @@ describe("resources/list", () => {
     expect(resources.map((r) => r.uri).sort()).toEqual(
       [
         "tastytrade://order-flow-reference",
+        "tastytrade://python-sdk-reference",
         "tastytrade://streaming-reference",
         "tastytrade://symbology-reference",
       ].sort(),
@@ -126,6 +127,25 @@ describe("resources/list", () => {
 });
 
 describe("resources/read on the static bundles", () => {
+  it("exposes SDK workflow, paper boundaries and the pinned example", async () => {
+    h = await createHarness();
+    const { text } = await readResource(h, "tastytrade://python-sdk-reference");
+    expect(text).toContain("streamer_symbol");
+    expect(text).toContain(
+      "await account.place_order(session, order, dry_run=True)",
+    );
+    expect(text).toContain("Direct SDK calls bypass");
+    expect(text).toContain("not a server-enforced idempotency key");
+    expect(text).toContain("may still arrive or become visible later");
+    expect(text).toContain("explicit recovery decision");
+    expect(text).toContain("newly minted token");
+    expect(text).toContain(
+      "github.com/tastyware/tastytrade/blob/master/docs/paper.rst",
+    );
+    expect(text).toContain("843327d9822d56a0e2b15cd427bf60d45284e950");
+    expect(text).toContain("caches a");
+  });
+
   it.each(STATIC_RESOURCES.map((r) => [r.uri] as const))(
     "%s returns a non-empty markdown body and issues no HTTP call",
     async (uri) => {

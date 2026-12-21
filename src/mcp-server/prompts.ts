@@ -422,6 +422,26 @@ export const NOT_ADVICE_DISCLAIMER =
 
 export const PROMPTS: PromptDefinition[] = [
   {
+    name: "build-python-strategy",
+    description:
+      "Build and test a Python trading strategy using the tastytrade SDK.",
+    arguments: [A("strategy", "Brief name or description of the strategy")],
+    render: (
+      args,
+    ) => `Help the operator build a Python trading strategy: ${inlineCode(args.strategy)}.
+
+1. Clarify the instruments, entry and exit rules, leg selection, sizing, risk limits, timing, and whether the operator wants a design, code, or tests. The strategy argument is a brief label, not a complete specification; ask follow-up questions. Do not invent trading decisions.
+2. Read tastytrade://python-sdk-reference for the SDK workflow, source documentation links, paper testing, and example project. Check the source documentation for the installed version; pin a compatible SDK version and verify signatures.
+3. Separate strategy decisions from data access, order construction, execution, and persistence. Use retrieved instruments and their leg builders instead of constructing option symbols manually; distinguish multi-leg orders from conditional complex orders. Verify quantities, open/close actions, price sign, increments, expirations, and multipliers.
+4. Start with deterministic offline tests. Cover stale or missing data, rejected orders, partial fills, timeouts, duplicate runs, holidays, and restart/reconciliation. Treat unknown order or position state as unknown, not flat. An absent order after an uncertain submission does not prove the original cannot still arrive; do not automatically resubmit solely on that basis.
+5. Explain risks, including maximum loss where calculable, assignment, liquidity, and unfilled orders. A dry run validates a request; it does not guarantee safety or a fill.
+6. If integration testing is wanted, explain that the official sandbox has limitations. The optional tastyware paper API is a separate paid service, not the official sandbox; verify current pricing and instrument support using https://github.com/tastyware/tastytrade/blob/master/docs/paper.rst. Paper account operations use PaperSession, while market data and instrument discovery use a normal SDK session. Do not connect or create paid resources without asking.
+
+Default to offline tests and no live submission. Direct Python SDK calls bypass this MCP server's confirmation, read-only, account-scope, and other safety controls. Generated code must not submit live orders by default; require explicit opt-in, identify the environment and account, and obtain explicit authorization before placing, modifying, or canceling a live order. Keep secrets out of code, logs, and chat.
+
+Output: strategy assumptions, a design or implementation appropriate to the request, tests, and outstanding risks.`,
+  },
+  {
     name: "portfolio-morning-briefing",
     description:
       "Pre-market briefing: market session, positions, % moves, open orders.",
